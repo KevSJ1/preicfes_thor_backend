@@ -19,3 +19,27 @@ export const studentQuestionContent = `
               'textoAlternativo', rm.texto_alternativo) ORDER BY vpr.orden)
              FROM version_pregunta_recurso vpr JOIN recurso_multimedia rm ON rm.id_recurso = vpr.id_recurso
             WHERE vpr.id_version_pregunta = vp.id_version_pregunta), '[]'::jsonb) AS recursos`;
+
+/** Subconsulta con los colegios donde el usuario (parámetro SQL `userParam`) tiene una vinculación activa. */
+export const memberInstitutions = (userParam) =>
+  `(SELECT ui.id_institucion FROM usuario_institucion ui WHERE ui.id_usuario = ${userParam} AND ui.estado = 'ACTIVA')`;
+
+/**
+ * Condición SQL: el cuestionario `c` es visible para el usuario.
+ * - El administrador lo ve todo, y cada quien ve lo que creó.
+ * - El coordinador (`managedParam` = su colegio, o NULL) ve todo lo de su colegio, también los borradores.
+ * - Los demás ven los publicados de su colegio y los globales que el administrador habilitó para su colegio.
+ *   Quien no pertenece a ningún colegio conserva el acceso a los globales publicados.
+ */
+export function visibleQuestionnaire(c, userParam, roleParam, managedParam) {
+  return `(
+    ${roleParam} = 'ADMINISTRADOR' OR ${c}.id_creada_por = ${userParam}
+    OR (${c}.id_institucion IS NOT NULL AND ${c}.id_institucion = ${managedParam})
+    OR (${c}.estado = 'PUBLICADO' AND (
+      ${c}.id_institucion IN ${memberInstitutions(userParam)}
+      OR (${c}.id_institucion IS NULL AND (
+        NOT EXISTS ${memberInstitutions(userParam)}
+        OR EXISTS (SELECT 1 FROM institucion_cuestionario ic
+                    WHERE ic.id_cuestionario = ${c}.id_cuestionario AND ic.id_institucion IN ${memberInstitutions(userParam)})))))
+  )`;
+}

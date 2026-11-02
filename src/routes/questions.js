@@ -3,6 +3,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { query, transaction } from '../db/pool.js';
 import { authenticate, authorize } from '../middleware/auth.js';
+import { memberInstitutions } from '../db/fragments.js';
 import { audit } from '../utils/audit.js';
 import { asyncHandler, HttpError, isUuid, parseLimit, sendData, requireUuidParams } from '../utils/http.js';
 
@@ -23,6 +24,7 @@ const questionBody = z.object({
   justificacion: z.string().nullable().optional(),
   temas: z.array(z.string().uuid()).max(30).default([]),
   recursos: z.array(z.string().uuid()).max(20).default([]),
+  institucionId: z.string().uuid().nullable().optional(),
 }).strict().superRefine((data, ctx) => {
   const letters = data.opciones.map((option) => option.letra);
   if (new Set(letters).size !== letters.length) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['opciones'], message: 'Las letras de las opciones deben ser únicas' });
@@ -30,6 +32,28 @@ const questionBody = z.object({
   if (new Set(orders).size !== orders.length) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['opciones'], message: 'El orden de las opciones debe ser único' });
   if (!letters.includes(data.respuestaCorrecta)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['respuestaCorrecta'], message: 'Debe coincidir con la letra de una opción' });
 });
+
+
+const WRITERS = ['ADMINISTRADOR', 'PROFESOR', 'GESTOR_INSTITUCIONAL'];
+
+/** Colegio que el coordinador gestiona (el de su vinculación verificada), o null si el usuario no es coordinador. */
+const managedInstitution = (user) => (user.rolInstitucional === 'GESTOR_INSTITUCIONAL' ? user.idInstitucion : null);
+
+/**
+ * Colegio dueño de una pregunta nueva (null = global). El administrador elige con `institucionId`;
+ * el coordinador siempre crea en su colegio; el profesor, en el colegio activo si lo tiene.
+ */
+function resolveQuestionInstitution(user, requested) {
+  if (user.rol === 'ADMINISTRADOR') return requested ?? null;
+  if (requested && requested !== user.idInstitucion) throw new HttpError(403, 'Solo puedes crear preguntas de tu colegio', 'FORBIDDEN');
+  if (!user.idInstitucion && (user.rol === 'GESTOR_INSTITUCIONAL' || user.rolInstitucional === 'GESTOR_INSTITUCIONAL')) {
+    throw new HttpError(400, 'No se pudo determinar tu colegio; envía X-Institution-Id', 'INSTITUTION_REQUIRED');
+  }
+  return user.idInstitucion ?? null;
+}
+
+// Condición SQL (sobre p = pregunta): preguntas globales o de un colegio al que pertenece el usuario.
+const questionInScope = (userParam) => `(p.id_institucion IS NULL OR p.id_institucion IN ${memberInstitutions(userParam)})`;
 
 async function insertVersion(client, user, questionId, version, data, batchId = null) {
   if (data.estimuloVersionId) {
@@ -93,7 +117,12 @@ async function insertVersion(client, user, questionId, version, data, batchId = 
 
 async function createQuestion(client, user, data, batchId = null) {
   const questionId = randomUUID();
-  await client.query('INSERT INTO pregunta (id_pregunta, id_creada_por, codigo) VALUES ($1, $2, $3)', [questionId, user.id, `Q-${questionId}`]);
+  const institutionId = resolveQuestionInstitution(user, data.institucionId);
+  if (institutionId) {
+    const institution = await client.query('SELECT 1 FROM institucion WHERE id_institucion = $1', [institutionId]);
+    if (!institution.rowCount) throw new HttpError(400, 'El colegio no existe', 'INVALID_REFERENCE');
+  }
+  await client.query('INSERT INTO pregunta (id_pregunta, id_creada_por, id_institucion, codigo) VALUES ($1, $2, $3, $4)', [questionId, user.id, institutionId, `Q-${questionId}`]);
   const versionId = await insertVersion(client, user, questionId, 1, data, batchId);
   return { preguntaId: questionId, versionId };
 }
@@ -108,6 +137,7 @@ function mapQuestion(row, includeAnswer = false) {
     explicacion: row.explicacion,
     estado: row.estado,
     creadaPor: row.id_creada_por,
+    institucionId: row.id_institucion,
     fuenteId: row.id_fuente,
     fechaCreacion: row.fecha_creacion,
     fechaPublicacion: row.fecha_publicacion,
@@ -124,7 +154,7 @@ function mapQuestion(row, includeAnswer = false) {
 }
 
 const selectQuestion = `
-  SELECT vp.id_version_pregunta, vp.id_pregunta, vp.id_creada_por, p.codigo, vp.numero_version, vp.enunciado,
+  SELECT vp.id_version_pregunta, vp.id_pregunta, vp.id_creada_por, p.id_institucion, p.codigo, vp.numero_version, vp.enunciado,
          vp.explicacion, vp.estado, vp.id_fuente, vp.fecha_creacion, vp.fecha_publicacion,
          tp.codigo AS tipo_codigo, tp.nombre AS tipo_nombre,
          nd.codigo AS dificultad_codigo, nd.nombre AS dificultad_nombre,
@@ -150,7 +180,11 @@ const selectQuestion = `
     LEFT JOIN clave_respuesta cr ON cr.id_version_pregunta = vp.id_version_pregunta
     LEFT JOIN opcion_respuesta op ON op.id_opcion = cr.id_opcion`;
 
-router.get('/', authorize('ADMINISTRADOR', 'PROFESOR', 'GESTOR_INSTITUCIONAL'), asyncHandler(async (req, res) => {
+// Quién ve la clave: el administrador, el autor y el coordinador del colegio dueño de la pregunta.
+const canManageQuestion = (user, row) => user.rol === 'ADMINISTRADOR' || row.id_creada_por === user.id
+  || (row.id_institucion !== null && row.id_institucion === managedInstitution(user));
+
+router.get('/', authorize(...WRITERS), asyncHandler(async (req, res) => {
   const params = [];
   const where = [];
   const uuidFilter = (value, condition) => {
@@ -164,17 +198,22 @@ router.get('/', authorize('ADMINISTRADOR', 'PROFESOR', 'GESTOR_INSTITUCIONAL'), 
   uuidFilter(req.query.dificultadId, (param) => `vp.id_dificultad = ${param}`);
   uuidFilter(req.query.tareaId, (param) => `vp.id_tarea = ${param}`);
   uuidFilter(req.query.temaId, (param) => `EXISTS (SELECT 1 FROM version_pregunta_tema f WHERE f.id_version_pregunta = vp.id_version_pregunta AND f.id_tema = ${param})`);
+  uuidFilter(req.query.institucionId, (param) => `p.id_institucion = ${param}`);
+  if (req.query.alcance === 'global') where.push('p.id_institucion IS NULL');
   if (req.user.rol !== 'ADMINISTRADOR') {
-    params.push(req.user.id);
-    where.push(`(vp.estado = 'PUBLICADA' OR vp.id_creada_por = $${params.length})`);
+    params.push(req.user.id, managedInstitution(req.user));
+    const userParam = `$${params.length - 1}`;
+    where.push(`${questionInScope(userParam)}
+      AND (vp.estado = 'PUBLICADA' OR vp.id_creada_por = ${userParam}
+           OR (p.id_institucion IS NOT NULL AND p.id_institucion = $${params.length}))`);
   }
   params.push(parseLimit(req.query.limit));
   const result = await query(`${selectQuestion} ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
     ORDER BY vp.fecha_creacion DESC LIMIT $${params.length}`, params);
-  sendData(res, result.rows.map((row) => mapQuestion(row, req.user.rol === 'ADMINISTRADOR' || row.id_creada_por === req.user.id)));
+  sendData(res, result.rows.map((row) => mapQuestion(row, canManageQuestion(req.user, row))));
 }));
 
-router.post('/', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(async (req, res) => {
+router.post('/', authorize(...WRITERS), asyncHandler(async (req, res) => {
   const parsed = questionBody.safeParse(req.body);
   if (!parsed.success) throw new HttpError(400, 'Pregunta inválida', 'VALIDATION_ERROR', parsed.error.flatten());
   const created = await transaction((client) => createQuestion(client, req.user, parsed.data));
@@ -182,7 +221,7 @@ router.post('/', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(async (req
 }));
 
 // Importación masiva: cada fila se procesa en un SAVEPOINT; las filas inválidas quedan en error_importacion.
-router.post('/import', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(async (req, res) => {
+router.post('/import', authorize(...WRITERS), asyncHandler(async (req, res) => {
   const parsed = z.object({
     nombreArchivo: z.string().trim().min(1).max(255),
     archivoUrl: z.string().url().max(1000).nullable().optional(),
@@ -246,7 +285,7 @@ router.post('/import', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(asyn
   sendData(res, summary, 201);
 }));
 
-router.get('/imports', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(async (req, res) => {
+router.get('/imports', authorize(...WRITERS), asyncHandler(async (req, res) => {
   const result = await query(
     `SELECT id_lote_importacion AS id, id_usuario AS "usuarioId", nombre_archivo AS "nombreArchivo",
             archivo_url AS "archivoUrl", estado, total_filas AS "totalFilas", filas_exitosas AS "filasExitosas",
@@ -259,7 +298,7 @@ router.get('/imports', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(asyn
   sendData(res, result.rows);
 }));
 
-router.get('/imports/:id', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(async (req, res) => {
+router.get('/imports/:id', authorize(...WRITERS), asyncHandler(async (req, res) => {
   const batch = await query(
     `SELECT id_lote_importacion AS id, id_usuario AS "usuarioId", nombre_archivo AS "nombreArchivo", estado,
             total_filas AS "totalFilas", filas_exitosas AS "filasExitosas", filas_fallidas AS "filasFallidas",
@@ -276,21 +315,25 @@ router.get('/imports/:id', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(
   sendData(res, { ...batch.rows[0], errores: errors.rows });
 }));
 
-router.get('/:id', authorize('ADMINISTRADOR', 'PROFESOR', 'GESTOR_INSTITUCIONAL'), asyncHandler(async (req, res) => {
+router.get('/:id', authorize(...WRITERS), asyncHandler(async (req, res) => {
+  const params = [req.params.id, req.user.id, req.user.rol, managedInstitution(req.user)];
   const result = await query(`${selectQuestion}
-    WHERE vp.id_version_pregunta = $1 AND (vp.estado = 'PUBLICADA' OR vp.id_creada_por = $2 OR $3 = 'ADMINISTRADOR')`,
-  [req.params.id, req.user.id, req.user.rol]);
+    WHERE vp.id_version_pregunta = $1 AND ($3 = 'ADMINISTRADOR' OR (${questionInScope('$2')}
+      AND (vp.estado = 'PUBLICADA' OR vp.id_creada_por = $2 OR (p.id_institucion IS NOT NULL AND p.id_institucion = $4))))`, params);
   if (!result.rowCount) throw new HttpError(404, 'Pregunta no encontrada', 'NOT_FOUND');
-  sendData(res, mapQuestion(result.rows[0], req.user.rol === 'ADMINISTRADOR' || result.rows[0].id_creada_por === req.user.id));
+  sendData(res, mapQuestion(result.rows[0], canManageQuestion(req.user, result.rows[0])));
 }));
 
-router.post('/:id/versions', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(async (req, res) => {
+router.post('/:id/versions', authorize(...WRITERS), asyncHandler(async (req, res) => {
   const parsed = questionBody.safeParse(req.body);
   if (!parsed.success) throw new HttpError(400, 'Versión inválida', 'VALIDATION_ERROR', parsed.error.flatten());
   const result = await transaction(async (client) => {
-    const question = await client.query('SELECT id_pregunta, id_creada_por FROM pregunta WHERE id_pregunta = $1 FOR UPDATE', [req.params.id]);
+    const question = await client.query('SELECT id_pregunta, id_creada_por, id_institucion FROM pregunta WHERE id_pregunta = $1 FOR UPDATE', [req.params.id]);
     if (!question.rowCount) throw new HttpError(404, 'Pregunta no encontrada', 'NOT_FOUND');
-    if (question.rows[0].id_creada_por !== req.user.id && req.user.rol !== 'ADMINISTRADOR') throw new HttpError(403, 'No puedes versionar esta pregunta', 'FORBIDDEN');
+    if (!canManageQuestion(req.user, question.rows[0])) throw new HttpError(403, 'No puedes versionar esta pregunta', 'FORBIDDEN');
+    if (parsed.data.institucionId !== undefined && parsed.data.institucionId !== question.rows[0].id_institucion) {
+      throw new HttpError(400, 'El colegio de una pregunta no se puede cambiar', 'VALIDATION_ERROR');
+    }
     const max = await client.query('SELECT COALESCE(max(numero_version), 0)::int AS version FROM version_pregunta WHERE id_pregunta = $1', [req.params.id]);
     const version = max.rows[0].version + 1;
     const versionId = await insertVersion(client, req.user, req.params.id, version, parsed.data);
@@ -301,18 +344,19 @@ router.post('/:id/versions', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandle
 
 // Publicar una versión archiva la versión publicada anterior de la misma pregunta.
 // Los cuestionarios ya publicados conservan la versión que referencian.
-router.post('/:id/publish', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(async (req, res) => {
+router.post('/:id/publish', authorize(...WRITERS), asyncHandler(async (req, res) => {
   const published = await transaction(async (client) => {
     const updated = await client.query(
       `UPDATE version_pregunta vp SET estado = 'PUBLICADA', fecha_publicacion = CURRENT_TIMESTAMP
          WHERE vp.id_version_pregunta = $1 AND vp.estado = 'BORRADOR'
-           AND (vp.id_creada_por = $2 OR $3 = 'ADMINISTRADOR')
+           AND (vp.id_creada_por = $2 OR $3 = 'ADMINISTRADOR'
+                OR EXISTS (SELECT 1 FROM pregunta pq WHERE pq.id_pregunta = vp.id_pregunta AND pq.id_institucion = $4))
            AND EXISTS (SELECT 1 FROM clave_respuesta cr WHERE cr.id_version_pregunta = vp.id_version_pregunta)
            AND (SELECT count(*) FROM opcion_respuesta op WHERE op.id_conjunto_opciones = vp.id_conjunto_opciones) >= 2
            AND (vp.id_version_estimulo IS NULL OR EXISTS (
                  SELECT 1 FROM version_estimulo ve WHERE ve.id_version_estimulo = vp.id_version_estimulo AND ve.estado = 'PUBLICADA'))
          RETURNING vp.id_version_pregunta AS id, vp.id_pregunta AS "preguntaId", vp.numero_version AS version, vp.estado`,
-      [req.params.id, req.user.id, req.user.rol],
+      [req.params.id, req.user.id, req.user.rol, managedInstitution(req.user)],
     );
     if (!updated.rowCount) return null;
     const archived = await client.query(
@@ -328,13 +372,15 @@ router.post('/:id/publish', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler
   sendData(res, published);
 }));
 
-router.post('/:id/archive', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(async (req, res) => {
+router.post('/:id/archive', authorize(...WRITERS), asyncHandler(async (req, res) => {
   const archived = await transaction(async (client) => {
     const updated = await client.query(
       `UPDATE version_pregunta SET estado = 'ARCHIVADA'
-        WHERE id_version_pregunta = $1 AND estado <> 'ARCHIVADA' AND (id_creada_por = $2 OR $3 = 'ADMINISTRADOR')
+        WHERE id_version_pregunta = $1 AND estado <> 'ARCHIVADA'
+          AND (id_creada_por = $2 OR $3 = 'ADMINISTRADOR'
+               OR EXISTS (SELECT 1 FROM pregunta pq WHERE pq.id_pregunta = version_pregunta.id_pregunta AND pq.id_institucion = $4))
         RETURNING id_version_pregunta AS id, id_pregunta AS "preguntaId", numero_version AS version, estado`,
-      [req.params.id, req.user.id, req.user.rol],
+      [req.params.id, req.user.id, req.user.rol, managedInstitution(req.user)],
     );
     if (updated.rowCount) await audit(client, req, { entidad: 'version_pregunta', entidadId: req.params.id, accion: 'ARCHIVAR' });
     return updated.rows[0];

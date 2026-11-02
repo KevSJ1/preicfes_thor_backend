@@ -1,9 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { query, transaction } from '../db/pool.js';
 import { authenticate, authorize } from '../middleware/auth.js';
 import { audit } from '../utils/audit.js';
-import { asyncHandler, HttpError, parseLimit, parseOffset, sendData, requireUuidParams } from '../utils/http.js';
+import { ensureMembership, leavePlaceholder, PLACEHOLDER_INSTITUTION_ID } from '../utils/institution-membership.js';
+import { asyncHandler, HttpError, isUuid, parseLimit, parseOffset, sendData, requireUuidParams } from '../utils/http.js';
 
 const router = Router();
 requireUuidParams(router, 'id');
@@ -15,6 +17,11 @@ const selectUser = `
   SELECT u.id_usuario AS id, u.nombres, u.apellidos, u.correo, u.estado,
          u.correo_verificado AS "correoVerificado", r.codigo AS rol, u.foto_perfil_url AS "fotoPerfilUrl",
          (u.google_sub IS NOT NULL) AS "vinculadoGoogle",
+         COALESCE((SELECT jsonb_agg(jsonb_build_object('id', i.id_institucion, 'nombre', i.nombre, 'estado', i.estado,
+                        'rol', ri.codigo, 'porAsignar', i.id_institucion = '${PLACEHOLDER_INSTITUTION_ID}') ORDER BY i.nombre)
+                     FROM usuario_institucion ui JOIN institucion i ON i.id_institucion = ui.id_institucion
+                     JOIN rol ri ON ri.id_rol = ui.id_rol_institucional
+                    WHERE ui.id_usuario = u.id_usuario AND ui.estado = 'ACTIVA'), '[]'::jsonb) AS colegios,
          u.fecha_registro AS "fechaRegistro", u.fecha_actualizacion AS "fechaActualizacion"
     FROM usuario u LEFT JOIN rol r ON r.id_rol = u.id_rol`;
 
@@ -62,6 +69,10 @@ router.get('/', authorize('ADMINISTRADOR'), asyncHandler(async (req, res) => {
   }
   if (userStates.includes(req.query.estado)) { params.push(req.query.estado); where.push(`u.estado = $${params.length}`); }
   if (roles.includes(req.query.rol)) { params.push(req.query.rol); where.push(`r.codigo = $${params.length}`); }
+  if (isUuid(req.query.institucionId)) {
+    params.push(req.query.institucionId);
+    where.push(`EXISTS (SELECT 1 FROM usuario_institucion f WHERE f.id_usuario = u.id_usuario AND f.estado = 'ACTIVA' AND f.id_institucion = $${params.length})`);
+  }
   params.push(parseLimit(req.query.limit), parseOffset(req.query.offset));
   const result = await query(
     `${selectUser} ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
@@ -90,6 +101,7 @@ router.patch('/:id', authorize('ADMINISTRADOR'), asyncHandler(async (req, res) =
     estado: z.enum(userStates).optional(),
     rol: z.enum(roles).optional(),
     correoVerificado: z.boolean().optional(),
+    institucionId: z.string().uuid().optional(),
   }).strict().refine((value) => Object.keys(value).length > 0, 'Envía al menos un campo');
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) throw new HttpError(400, 'Actualización inválida', 'VALIDATION_ERROR', parsed.error.flatten());
@@ -112,6 +124,50 @@ router.patch('/:id', authorize('ADMINISTRADOR'), asyncHandler(async (req, res) =
        WHERE id_usuario = $1`,
       [req.params.id, fields.estado ?? null, roleId ?? null, fields.correoVerificado ?? null],
     );
+    const targetRole = fields.rol ?? before.rows[0].rol;
+    if (targetRole === 'ADMINISTRADOR') {
+      if (fields.institucionId) throw new HttpError(400, 'El administrador no pertenece a ningún colegio', 'VALIDATION_ERROR');
+      // El super administrador no pertenece a colegios.
+      await client.query(`UPDATE usuario_institucion SET estado = 'RETIRADA', fecha_desvinculacion = COALESCE(fecha_desvinculacion, CURRENT_TIMESTAMP) WHERE id_usuario = $1 AND estado = 'ACTIVA'`, [req.params.id]);
+    } else {
+      if (fields.institucionId) {
+        if (fields.institucionId === PLACEHOLDER_INSTITUTION_ID) throw new HttpError(400, 'Asigna un colegio real, no COLEGIO POR ASIGNAR', 'VALIDATION_ERROR');
+        const institution = await client.query('SELECT estado FROM institucion WHERE id_institucion = $1', [fields.institucionId]);
+        if (!institution.rowCount) throw new HttpError(400, 'El colegio no existe', 'INVALID_REFERENCE');
+        if (institution.rows[0].estado !== 'ACTIVA') throw new HttpError(409, 'El colegio no está activo', 'INVALID_STATE');
+        await leavePlaceholder(client, req.params.id);
+        // Un estudiante solo puede estar en un colegio: asignarle uno lo mueve; profesores y coordinadores conservan los demás.
+        if (targetRole === 'ESTUDIANTE') {
+          await client.query(
+            `UPDATE usuario_institucion SET estado = 'RETIRADA', fecha_desvinculacion = COALESCE(fecha_desvinculacion, CURRENT_TIMESTAMP)
+              WHERE id_usuario = $1 AND estado = 'ACTIVA' AND id_institucion <> $2`,
+            [req.params.id, fields.institucionId],
+          );
+        }
+        await client.query(
+          `INSERT INTO usuario_institucion (id_usuario_institucion, id_institucion, id_usuario, id_rol_institucional)
+           SELECT $1, $2, $3, id_rol FROM rol WHERE codigo = $4
+           ON CONFLICT (id_institucion, id_usuario) DO UPDATE SET estado = 'ACTIVA', fecha_desvinculacion = NULL,
+             id_rol_institucional = EXCLUDED.id_rol_institucional`,
+          [randomUUID(), fields.institucionId, req.params.id, targetRole],
+        );
+      } else if (fields.rol) {
+        // Cambió el rol global: el rol dentro de sus colegios sigue al global.
+        await client.query(
+          `UPDATE usuario_institucion SET id_rol_institucional = $2 WHERE id_usuario = $1 AND estado = 'ACTIVA'`,
+          [req.params.id, roleId],
+        );
+      }
+      await ensureMembership(client, req.params.id, targetRole);
+      if (fields.estado === 'ACTIVO') {
+        const real = await client.query(
+          `SELECT 1 FROM usuario_institucion ui JOIN institucion i ON i.id_institucion = ui.id_institucion
+            WHERE ui.id_usuario = $1 AND ui.estado = 'ACTIVA' AND ui.id_institucion <> $2 AND i.estado = 'ACTIVA'`,
+          [req.params.id, PLACEHOLDER_INSTITUTION_ID],
+        );
+        if (!real.rowCount) throw new HttpError(409, 'Asigna un colegio al usuario (institucionId) antes de activarlo', 'SCHOOL_REQUIRED');
+      }
+    }
     const after = await client.query(`${selectUser} WHERE u.id_usuario = $1`, [req.params.id]);
     // Una cuenta que deja de estar activa o cambia de rol pierde sus sesiones de refresco.
     if ((fields.estado && fields.estado !== 'ACTIVO') || (fields.rol && fields.rol !== before.rows[0].rol)) {

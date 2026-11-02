@@ -8,7 +8,7 @@ import { asyncHandler, HttpError, parseLimit, requireUuidParams, sendData } from
 // Solo metadatos: el binario vive en un almacenamiento de objetos privado que entrega la URL.
 const router = Router();
 requireUuidParams(router, 'id');
-router.use(authenticate, authorize('ADMINISTRADOR', 'PROFESOR'));
+router.use(authenticate, authorize('ADMINISTRADOR', 'PROFESOR', 'GESTOR_INSTITUCIONAL'));
 
 const mediaColumns = `id_recurso AS id, tipo, url, nombre_archivo AS "nombreArchivo",
   texto_alternativo AS "textoAlternativo", mime_type AS "mimeType", tamano_bytes AS "tamanoBytes",

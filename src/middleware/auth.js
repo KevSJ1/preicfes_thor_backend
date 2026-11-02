@@ -3,6 +3,51 @@ import { env } from '../config/env.js';
 import { query } from '../db/pool.js';
 import { HttpError, isUuid } from '../utils/http.js';
 
+/**
+ * Vinculaciones activas del usuario con el estado de cada colegio. Un usuario cuyos colegios están todos
+ * deshabilitados (suscripción vencida) queda bloqueado con 403 SCHOOL_DISABLED; el administrador nunca.
+ */
+async function resolveInstitution(user, requestedId) {
+  if (user.rol_global === 'ADMINISTRADOR') {
+    const membership = requestedId ? await query(
+      `SELECT r.codigo FROM usuario_institucion ui JOIN rol r ON r.id_rol = ui.id_rol_institucional
+         JOIN institucion i ON i.id_institucion = ui.id_institucion
+        WHERE ui.id_usuario = $1 AND ui.id_institucion = $2 AND ui.estado = 'ACTIVA' AND i.estado = 'ACTIVA'`,
+      [user.id_usuario, requestedId],
+    ) : { rows: [] };
+    return { institutionId: requestedId, rolInstitucional: membership.rows[0]?.codigo ?? null };
+  }
+  const memberships = (await query(
+    `SELECT ui.id_institucion, i.estado AS estado_institucion, r.codigo
+       FROM usuario_institucion ui
+       JOIN rol r ON r.id_rol = ui.id_rol_institucional
+       JOIN institucion i ON i.id_institucion = ui.id_institucion
+      WHERE ui.id_usuario = $1 AND ui.estado = 'ACTIVA'`,
+    [user.id_usuario],
+  )).rows;
+  const enabled = memberships.filter((row) => row.estado_institucion === 'ACTIVA');
+  if (memberships.length && !enabled.length) {
+    throw new HttpError(403, 'El colegio está deshabilitado; contacta al administrador', 'SCHOOL_DISABLED');
+  }
+  if (requestedId && memberships.some((row) => row.id_institucion === requestedId && row.estado_institucion !== 'ACTIVA')) {
+    throw new HttpError(403, 'El colegio está deshabilitado; contacta al administrador', 'SCHOOL_DISABLED');
+  }
+  const chosen = requestedId ? enabled.find((row) => row.id_institucion === requestedId) : null;
+  return { institutionId: chosen?.id_institucion ?? null, rolInstitucional: chosen?.codigo ?? null };
+}
+
+/** Lanza 403 SCHOOL_DISABLED si todos los colegios activos del usuario están deshabilitados. */
+export async function assertSchoolEnabled(userId) {
+  const result = await query(
+    `SELECT count(*)::int AS total, count(*) FILTER (WHERE i.estado = 'ACTIVA')::int AS activos
+       FROM usuario_institucion ui JOIN institucion i ON i.id_institucion = ui.id_institucion
+      WHERE ui.id_usuario = $1 AND ui.estado = 'ACTIVA'`,
+    [userId],
+  );
+  const { total, activos } = result.rows[0];
+  if (total > 0 && activos === 0) throw new HttpError(403, 'El colegio está deshabilitado; contacta al administrador', 'SCHOOL_DISABLED');
+}
+
 export async function authenticate(req, _res, next) {
   try {
     const [scheme, token] = (req.get('authorization') ?? '').split(' ');
@@ -25,18 +70,7 @@ export async function authenticate(req, _res, next) {
     const user = result.rows[0];
     if (!user || user.estado !== 'ACTIVO') throw new HttpError(401, 'La sesión no es válida', 'UNAUTHORIZED');
 
-    let rolInstitucional = null;
-    if (institutionId) {
-      const membership = await query(
-        `SELECT r.codigo
-           FROM usuario_institucion ui
-           JOIN rol r ON r.id_rol = ui.id_rol_institucional
-           JOIN institucion i ON i.id_institucion = ui.id_institucion
-          WHERE ui.id_usuario = $1 AND ui.id_institucion = $2 AND ui.estado = 'ACTIVA' AND i.estado = 'ACTIVA'`,
-        [user.id_usuario, institutionId],
-      );
-      rolInstitucional = membership.rows[0]?.codigo ?? null;
-    }
+    const { institutionId: resolvedId, rolInstitucional } = await resolveInstitution(user, institutionId);
 
     req.user = {
       id: user.id_usuario,
@@ -47,7 +81,7 @@ export async function authenticate(req, _res, next) {
       rol: user.rol_global,
       rolInstitucional,
       // Solo se expone la institución si la vinculación activa fue verificada.
-      idInstitucion: rolInstitucional ? institutionId : null,
+      idInstitucion: rolInstitucional ? resolvedId : null,
     };
     next();
   } catch (error) {

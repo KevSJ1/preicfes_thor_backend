@@ -130,7 +130,7 @@ Con la API en marcha, abre `/api/documentacion` (por ejemplo `http://localhost:3
 | Rol | Alcance |
 | --- | --- |
 | `ADMINISTRADOR` | Toda la plataforma: usuarios, catálogos, instituciones, solicitudes, auditoría. |
-| `GESTOR_INSTITUCIONAL` | Con `X-Institution-Id`: miembros (profesores), aulas y progreso de su institución. |
+| `GESTOR_INSTITUCIONAL` (coordinador) | Con `X-Institution-Id`: miembros, enlace de invitación, alta de estudiantes, preguntas, plantillas y cuestionarios **de su colegio**, aulas y progreso. |
 | `PROFESOR` | Banco de preguntas/estímulos, plantillas, cuestionarios, sus aulas y asignaciones. |
 | `ESTUDIANTE` | Matricularse con código, presentar intentos libres o asignados, ver sus resultados. |
 
@@ -246,7 +246,13 @@ Ejemplo: `GET /catalogs/pruebas/:id/competencias`, `POST /catalogs/afirmaciones/
 | `PATCH` | `/institutions/:id` | `ADM` `GES` | Edita datos; solo admin cambia `estado`. |
 | `GET` | `/institutions/:id/progress` | 🔐 | Progreso por aula (un profesor solo ve sus aulas). |
 | `GET` | `/institutions/:id/members` | `ADM` `GES` | Miembros. |
-| `POST` | `/institutions/:id/members` | `ADM` `GES` | `{ correo, rol }`. El gestor solo vincula profesores; el rol global debe coincidir. |
+| `GET` | `/institutions/:id/members?rol=` | `ADM` `GES` | Miembros; `rol` filtra (`ESTUDIANTE`, `PROFESOR`, `GESTOR_INSTITUCIONAL`). |
+| `POST` | `/institutions/:id/members` | `ADM` `GES` | `{ correo, rol }`. El gestor solo vincula profesores; el rol global debe coincidir. El admin asigna así al coordinador. |
+| `POST` | `/institutions/:id/students` | `ADM` `GES` | Alta directa: `{ correo }` de un estudiante existente, o `{ correo, nombres, apellidos, contrasena }` para crearlo ACTIVO. Un gestor solo en su colegio. |
+| `GET` `POST` `PATCH` | `/institutions/:id/invitations[/:invitationId]` | `ADM` `GES` | Código/enlace de invitación del colegio (`codigo`, `fechaExpiracion`, `usosMaximos`; `PATCH { activa:false }` lo revoca). |
+| `POST` | `/institutions/join` | `EST` | `{ codigo }`: el estudiante entra ACTIVO al colegio. Solo puede estar activo en uno. |
+| `GET` | `/institutions/:id/questionnaires` | `ADM` `GES` | Cuestionarios globales habilitados para el colegio. |
+| `POST` `DELETE` | `/institutions/:id/questionnaires[/:cuestionarioId]` | `ADM` | Habilita (`{ cuestionarioId }`, solo globales publicados) o quita un cuestionario global del colegio. |
 | `PATCH` | `/institutions/:id/members/:memberId` | `ADM` `GES` | `{ estado }`. |
 
 </details>
@@ -402,3 +408,16 @@ stateDiagram-v2
 - `usuario` guarda la foto de perfil en `foto_perfil_url` y la cuenta de Google en `google_sub` (única). `contrasena_hash` admite `NULL` para cuentas solo-Google y un `CHECK` exige al menos uno de los dos.
 - `fecha_actualizacion` no tiene default en varias tablas; la API la completa explícitamente.
 - PostgreSQL impone reglas adicionales mediante triggers: el profesor de un aula debe estar vinculado a la institución, solo estudiantes activos se matriculan y solo el profesor del aula crea asignaciones.
+
+## Multitenancy por colegio
+
+- **Registro**: todo usuario nuevo es `ESTUDIANTE` y `PENDIENTE` hasta que el administrador (super administrador) lo apruebe con `PATCH /users/:id`. Si se registra con `codigoInvitacion` (`POST /auth/register`) de un colegio, entra `ACTIVO` y vinculado.
+- **Coordinador**: el admin le da el rol global `GESTOR_INSTITUCIONAL` y lo vincula al colegio con `POST /institutions/:id/members`. El cliente envía `X-Institution-Id`.
+- **Contenido**: `pregunta`, `plantilla_evaluacion` y `cuestionario` tienen `id_institucion` (NULL = global, lo crea el admin y lo ven todos). El coordinador crea, versiona, publica y archiva solo lo de su colegio; no puede tocar lo global. El admin puede crear contenido global o de un colegio (`institucionId`). Una pregunta de un colegio no entra en cuestionarios de otro colegio ni globales.
+- **Pruebas de un colegio**: ve los cuestionarios propios publicados y los globales que el admin habilitó. Quien no pertenece a ningún colegio sigue viendo los globales publicados.
+- **Colegio deshabilitado**: `PATCH /institutions/:id { estado: "BLOQUEADA" }` (solo admin). Sus usuarios reciben `403 SCHOOL_DISABLED` en login, refresh y cualquier petición, sin cambiar su estado personal; al reactivar el colegio vuelven a entrar. El admin nunca se bloquea.
+- Las imágenes de las preguntas son **opcionales** (`recursos`).
+- **COLEGIO POR ASIGNAR**: colegio de sistema (id fijo `00000000-0000-4000-8000-000000000001`). Todo registro (normal o Google) queda vinculado a él. No admite miembros, invitaciones, edición ni deshabilitarlo (`409 PROTECTED_INSTITUTION`).
+- **Asignar colegio** (admin): `PATCH /users/:id { institucionId }` saca al usuario del comodín y lo vincula al colegio real (un estudiante solo puede estar en uno; profesores y coordinadores conservan los demás). Activar (`estado: ACTIVO`) a un estudiante, profesor o coordinador sin colegio real responde `409 SCHOOL_REQUIRED`; el administrador no pertenece a colegios. `GET /users` y `GET /users/:id` traen `colegios` (con `porAsignar`) y `GET /users?institucionId=` filtra.
+- El colegio del usuario autenticado se consulta con `GET /users/me/institutions` (el login no lo incluye).
+- Bases ya creadas: aplica `SQL/migrations/002_multitenant_colegios.sql` y `003_colegio_por_asignar.sql` (esta última vincula a los usuarios existentes al comodín sin cambiar su estado).

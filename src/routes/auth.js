@@ -7,9 +7,10 @@ import { OAuth2Client } from 'google-auth-library';
 import { z } from 'zod';
 import { env } from '../config/env.js';
 import { query, transaction } from '../db/pool.js';
-import { authenticate, signAccessToken } from '../middleware/auth.js';
+import { assertSchoolEnabled, authenticate, signAccessToken } from '../middleware/auth.js';
 import { sensitiveLimiter } from '../middleware/rate-limit.js';
 import { audit } from '../utils/audit.js';
+import { ensureMembership, redeemInstitutionInvitation } from '../utils/institution-membership.js';
 import { asyncHandler, HttpError, isUuid, sendData } from '../utils/http.js';
 
 const router = Router();
@@ -50,19 +51,38 @@ function userSummary(user) {
   };
 }
 
+// Todo registro nuevo es ESTUDIANTE y queda PENDIENTE hasta que un administrador lo apruebe.
+// Con un código de invitación de colegio válido, entra ACTIVO y vinculado a ese colegio.
 router.post('/register', sensitiveLimiter, asyncHandler(async (req, res) => {
-  const parsed = credentials.extend({ nombres: z.string().trim().min(1).max(100), apellidos: z.string().trim().min(1).max(100) }).safeParse(req.body);
+  const parsed = credentials.extend({
+    nombres: z.string().trim().min(1).max(100),
+    apellidos: z.string().trim().min(1).max(100),
+    codigoInvitacion: z.string().trim().min(6).max(80).regex(/^[A-Za-z0-9_-]+$/).optional(),
+  }).safeParse(req.body);
   if (!parsed.success) throw new HttpError(400, 'Datos de registro inválidos', 'VALIDATION_ERROR', parsed.error.flatten());
-  const { nombres, apellidos, correo, contrasena } = parsed.data;
+  const { nombres, apellidos, correo, contrasena, codigoInvitacion } = parsed.data;
   const role = await query(`SELECT id_rol FROM rol WHERE codigo = 'ESTUDIANTE'`);
   if (!role.rowCount) throw new HttpError(500, 'No está configurado el rol ESTUDIANTE');
-  const result = await query(
-    `INSERT INTO usuario (id_usuario, id_rol, nombres, apellidos, correo, contrasena_hash, estado, fecha_actualizacion)
-     VALUES ($1, $2, $3, $4, lower(btrim($5)), $6, 'PENDIENTE', CURRENT_TIMESTAMP)
-     RETURNING id_usuario, nombres, apellidos, correo, estado`,
-    [randomUUID(), role.rows[0].id_rol, nombres, apellidos, correo, await argon2.hash(contrasena)],
-  );
-  sendData(res, { id: result.rows[0].id_usuario, estado: result.rows[0].estado, mensaje: 'Cuenta creada; requiere activación.' }, 201);
+  const hash = await argon2.hash(contrasena);
+  const created = await transaction(async (client) => {
+    const result = await client.query(
+      `INSERT INTO usuario (id_usuario, id_rol, nombres, apellidos, correo, contrasena_hash, estado, fecha_actualizacion)
+       VALUES ($1, $2, $3, $4, lower(btrim($5)), $6, $7, CURRENT_TIMESTAMP)
+       RETURNING id_usuario, estado`,
+      [randomUUID(), role.rows[0].id_rol, nombres, apellidos, correo, hash, codigoInvitacion ? 'ACTIVO' : 'PENDIENTE'],
+    );
+    if (!codigoInvitacion) await ensureMembership(client, result.rows[0].id_usuario, 'ESTUDIANTE');
+    const institution = codigoInvitacion
+      ? await redeemInstitutionInvitation(client, req, codigoInvitacion, result.rows[0].id_usuario)
+      : null;
+    return { ...result.rows[0], institution };
+  });
+  sendData(res, {
+    id: created.id_usuario,
+    estado: created.estado,
+    institucion: created.institution,
+    mensaje: created.institution ? `Cuenta creada y vinculada a ${created.institution.institucion}.` : 'Cuenta creada; requiere activación.',
+  }, 201);
 }));
 
 router.post('/login', sensitiveLimiter, asyncHandler(async (req, res) => {
@@ -78,6 +98,7 @@ router.post('/login', sensitiveLimiter, asyncHandler(async (req, res) => {
   const passwordMatches = await argon2.verify(user?.contrasena_hash ?? await dummyHash, parsed.data.contrasena).catch(() => false);
   if (!user || !passwordMatches || user.estado !== 'ACTIVO') throw new HttpError(401, 'Credenciales incorrectas o cuenta inactiva', 'INVALID_CREDENTIALS');
 
+  await assertSchoolEnabled(user.id_usuario);
   const refreshToken = issueRefreshToken(user.id_usuario);
   await saveSession({ query }, req, user.id_usuario, refreshToken);
   sendData(res, { accessToken: signAccessToken(user.id_usuario), refreshToken, user: userSummary(user) });
@@ -97,6 +118,7 @@ router.post('/refresh', sensitiveLimiter, asyncHandler(async (req, res) => {
   );
   const user = userResult.rows[0];
   if (!user || user.estado !== 'ACTIVO') throw new HttpError(401, 'La cuenta no está activa', 'UNAUTHORIZED');
+  await assertSchoolEnabled(user.id_usuario);
 
   const nextRefreshToken = issueRefreshToken(payload.sub);
   const rotated = await transaction(async (client) => {
@@ -181,6 +203,7 @@ router.post('/google', sensitiveLimiter, asyncHandler(async (req, res) => {
       [randomUUID(), role.rows[0].id_rol, (profile.given_name || profile.name || profile.email.split('@')[0]).slice(0, 100),
         (profile.family_name ?? '').slice(0, 100), profile.email, profile.sub, picture],
     );
+    await ensureMembership(client, created.rows[0].id_usuario, 'ESTUDIANTE');
     return { created: true, user: created.rows[0] };
   });
 
@@ -190,6 +213,7 @@ router.post('/google', sensitiveLimiter, asyncHandler(async (req, res) => {
   if (outcome.user.estado !== 'ACTIVO') {
     throw new HttpError(403, 'La cuenta aún no está activa', 'ACCOUNT_NOT_ACTIVE', { estado: outcome.user.estado });
   }
+  await assertSchoolEnabled(outcome.user.id_usuario);
   const refreshToken = issueRefreshToken(outcome.user.id_usuario);
   await saveSession({ query }, req, outcome.user.id_usuario, refreshToken);
   sendData(res, { accessToken: signAccessToken(outcome.user.id_usuario), refreshToken, user: userSummary(outcome.user) });

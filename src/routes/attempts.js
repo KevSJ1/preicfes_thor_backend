@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { query, transaction } from '../db/pool.js';
-import { studentQuestionContent } from '../db/fragments.js';
+import { studentQuestionContent, visibleQuestionnaire } from '../db/fragments.js';
 import { authenticate, authorize } from '../middleware/auth.js';
 import { asyncHandler, HttpError, parseLimit, requireUuidParams, sendData } from '../utils/http.js';
 
@@ -78,8 +78,9 @@ router.post('/free', authorize('ESTUDIANTE'), asyncHandler(async (req, res) => {
   if (!parsed.success) throw new HttpError(400, 'cuestionarioId requerido', 'VALIDATION_ERROR');
   const result = await transaction(async (client) => {
     const questionnaire = await client.query(
-      `SELECT id_cuestionario FROM cuestionario WHERE id_cuestionario = $1 AND estado = 'PUBLICADO' FOR SHARE`,
-      [parsed.data.cuestionarioId],
+      `SELECT c.id_cuestionario FROM cuestionario c
+        WHERE c.id_cuestionario = $1 AND c.estado = 'PUBLICADO' AND ${visibleQuestionnaire('c', '$2', `'ESTUDIANTE'`, 'NULL::uuid')} FOR SHARE OF c`,
+      [parsed.data.cuestionarioId, req.user.id],
     );
     if (!questionnaire.rowCount) throw new HttpError(404, 'Cuestionario publicado no encontrado', 'NOT_FOUND');
     // Serializa los inicios concurrentes del mismo estudiante.

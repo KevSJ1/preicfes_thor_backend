@@ -3,26 +3,36 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { query, transaction } from '../db/pool.js';
 import { authenticate, authorize } from '../middleware/auth.js';
-import { studentQuestionContent } from '../db/fragments.js';
+import { memberInstitutions, studentQuestionContent, visibleQuestionnaire } from '../db/fragments.js';
 import { audit } from '../utils/audit.js';
-import { asyncHandler, HttpError, parseLimit, requireUuidParams, sendData } from '../utils/http.js';
+import { asyncHandler, HttpError, isUuid, parseLimit, requireUuidParams, sendData } from '../utils/http.js';
 
 const router = Router();
 requireUuidParams(router, 'id', 'sessionId', 'itemId');
 router.use(authenticate);
 
-async function assertQuestionnaireOwner(id, userId, role) {
-  const result = await query('SELECT id_cuestionario, id_creada_por, estado FROM cuestionario WHERE id_cuestionario = $1', [id]);
+const WRITERS = ['ADMINISTRADOR', 'PROFESOR', 'GESTOR_INSTITUCIONAL'];
+const READERS = [...WRITERS, 'ESTUDIANTE'];
+
+/** Colegio que el coordinador gestiona (el de su vinculación verificada), o null si el usuario no es coordinador. */
+const managedInstitution = (user) => (user.rolInstitucional === 'GESTOR_INSTITUCIONAL' ? user.idInstitucion : null);
+
+// El administrador gestiona todo; el autor, lo suyo; el coordinador, todo lo de su colegio.
+const canManage = (user, questionnaire) => user.rol === 'ADMINISTRADOR' || questionnaire.id_creada_por === user.id
+  || (questionnaire.id_institucion !== null && questionnaire.id_institucion === managedInstitution(user));
+
+async function assertQuestionnaireOwner(id, user) {
+  const result = await query('SELECT id_cuestionario, id_creada_por, id_institucion, estado FROM cuestionario WHERE id_cuestionario = $1', [id]);
   const questionnaire = result.rows[0];
   if (!questionnaire) throw new HttpError(404, 'Cuestionario no encontrado', 'NOT_FOUND');
-  if (questionnaire.id_creada_por !== userId && role !== 'ADMINISTRADOR') throw new HttpError(403, 'No puedes modificar este cuestionario', 'FORBIDDEN');
+  if (!canManage(user, questionnaire)) throw new HttpError(403, 'No puedes modificar este cuestionario', 'FORBIDDEN');
   if (questionnaire.estado !== 'BORRADOR') throw new HttpError(409, 'Solo se puede modificar un cuestionario en borrador', 'IMMUTABLE_RESOURCE');
   return questionnaire;
 }
 
-router.get('/', authorize('ADMINISTRADOR', 'PROFESOR', 'GESTOR_INSTITUCIONAL', 'ESTUDIANTE'), asyncHandler(async (req, res) => {
+router.get('/', authorize(...READERS), asyncHandler(async (req, res) => {
   const result = await query(
-    `SELECT c.id_cuestionario AS id, c.nombre, c.estado, c.id_creada_por AS "creadaPor",
+    `SELECT c.id_cuestionario AS id, c.nombre, c.estado, c.id_creada_por AS "creadaPor", c.id_institucion AS "institucionId",
             c.fecha_creacion AS "fechaCreacion", c.fecha_publicacion AS "fechaPublicacion",
             m.codigo AS modalidad,
             (SELECT count(*)::int FROM sesion_cuestionario sc WHERE sc.id_cuestionario = c.id_cuestionario) AS "totalSesiones",
@@ -30,31 +40,47 @@ router.get('/', authorize('ADMINISTRADOR', 'PROFESOR', 'GESTOR_INSTITUCIONAL', '
               WHERE sc.id_cuestionario = c.id_cuestionario) AS "totalPreguntas"
        FROM cuestionario c JOIN plantilla_evaluacion p ON p.id_plantilla = c.id_plantilla
        JOIN modalidad_evaluacion m ON m.id_modalidad = p.id_modalidad
-      WHERE c.estado = 'PUBLICADO' OR c.id_creada_por = $1 OR $2 = 'ADMINISTRADOR'
+      WHERE ${visibleQuestionnaire('c', '$1', '$2', '$4')}
+        AND ($5::uuid IS NULL OR c.id_institucion = $5)
       ORDER BY c.fecha_creacion DESC LIMIT $3`,
-    [req.user.id, req.user.rol, parseLimit(req.query.limit)],
+    [req.user.id, req.user.rol, parseLimit(req.query.limit), managedInstitution(req.user), isUuid(req.query.institucionId) ? req.query.institucionId : null],
   );
   sendData(res, result.rows);
 }));
 
-router.post('/', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(async (req, res) => {
-  const parsed = z.object({ plantillaId: z.string().uuid(), nombre: z.string().trim().min(1).max(180) }).strict().safeParse(req.body);
+router.post('/', authorize(...WRITERS), asyncHandler(async (req, res) => {
+  const parsed = z.object({ plantillaId: z.string().uuid(), nombre: z.string().trim().min(1).max(180), institucionId: z.string().uuid().nullable().optional() }).strict().safeParse(req.body);
   if (!parsed.success) throw new HttpError(400, 'Cuestionario inválido', 'VALIDATION_ERROR', parsed.error.flatten());
+  // El administrador elige el colegio (o global); el resto crea en su colegio activo.
+  const requested = parsed.data.institucionId;
+  if (req.user.rol !== 'ADMINISTRADOR' && requested && requested !== req.user.idInstitucion) {
+    throw new HttpError(403, 'Solo puedes crear cuestionarios de tu colegio', 'FORBIDDEN');
+  }
+  const institutionId = req.user.rol === 'ADMINISTRADOR' ? (requested ?? null) : (req.user.idInstitucion ?? null);
+  if (!institutionId && req.user.rol === 'GESTOR_INSTITUCIONAL') {
+    throw new HttpError(400, 'No se pudo determinar tu colegio; envía X-Institution-Id', 'INSTITUTION_REQUIRED');
+  }
+  if (institutionId) {
+    const institution = await query('SELECT 1 FROM institucion WHERE id_institucion = $1', [institutionId]);
+    if (!institution.rowCount) throw new HttpError(400, 'El colegio no existe', 'INVALID_REFERENCE');
+  }
   const template = await query(
-    `SELECT 1 FROM plantilla_evaluacion WHERE id_plantilla = $1 AND activa AND (oficial OR id_creada_por = $2 OR $3 = 'ADMINISTRADOR')`,
-    [parsed.data.plantillaId, req.user.id, req.user.rol],
+    `SELECT 1 FROM plantilla_evaluacion WHERE id_plantilla = $1 AND activa
+        AND (oficial OR id_creada_por = $2 OR $3 = 'ADMINISTRADOR' OR id_institucion IN ${memberInstitutions('$2')})
+        AND (id_institucion IS NULL OR id_institucion = $4)`,
+    [parsed.data.plantillaId, req.user.id, req.user.rol, institutionId],
   );
   if (!template.rowCount) throw new HttpError(400, 'La plantilla no existe, está inactiva o no es accesible', 'INVALID_REFERENCE');
   const result = await query(
-    `INSERT INTO cuestionario (id_cuestionario, id_plantilla, id_creada_por, nombre)
-     VALUES ($1, $2, $3, $4)
-     RETURNING id_cuestionario AS id, nombre, estado, fecha_creacion AS "fechaCreacion"`,
-    [randomUUID(), parsed.data.plantillaId, req.user.id, parsed.data.nombre],
+    `INSERT INTO cuestionario (id_cuestionario, id_plantilla, id_creada_por, id_institucion, nombre)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id_cuestionario AS id, nombre, estado, id_institucion AS "institucionId", fecha_creacion AS "fechaCreacion"`,
+    [randomUUID(), parsed.data.plantillaId, req.user.id, institutionId, parsed.data.nombre],
   );
   sendData(res, result.rows[0], 201);
 }));
 
-router.get('/:id', authorize('ADMINISTRADOR', 'PROFESOR', 'GESTOR_INSTITUCIONAL', 'ESTUDIANTE'), asyncHandler(async (req, res) => {
+router.get('/:id', authorize(...READERS), asyncHandler(async (req, res) => {
   const result = await query(
     `SELECT c.id_cuestionario AS id, c.nombre, c.estado, c.fecha_publicacion AS "fechaPublicacion",
             sc.id_sesion_cuestionario AS "sesionId", sc.numero_sesion AS "numeroSesion",
@@ -68,9 +94,9 @@ router.get('/:id', authorize('ADMINISTRADOR', 'PROFESOR', 'GESTOR_INSTITUCIONAL'
        LEFT JOIN version_pregunta vp ON vp.id_version_pregunta = ic.id_version_pregunta
        LEFT JOIN tipo_pregunta tp ON tp.id_tipo_pregunta = vp.id_tipo_pregunta
        LEFT JOIN nivel_dificultad nd ON nd.id_dificultad = vp.id_dificultad
-      WHERE c.id_cuestionario = $1 AND (c.estado = 'PUBLICADO' OR c.id_creada_por = $2 OR $3 = 'ADMINISTRADOR')
+      WHERE c.id_cuestionario = $1 AND ${visibleQuestionnaire('c', '$2', '$3', '$4')}
       ORDER BY sc.orden, ic.orden`,
-    [req.params.id, req.user.id, req.user.rol],
+    [req.params.id, req.user.id, req.user.rol, managedInstitution(req.user)],
   );
   if (!result.rowCount) throw new HttpError(404, 'Cuestionario no encontrado', 'NOT_FOUND');
   const header = result.rows[0];
@@ -91,8 +117,8 @@ router.get('/:id', authorize('ADMINISTRADOR', 'PROFESOR', 'GESTOR_INSTITUCIONAL'
   sendData(res, { id: header.id, nombre: header.nombre, estado: header.estado, fechaPublicacion: header.fechaPublicacion, sesiones: [...sessions.values()] });
 }));
 
-router.post('/:id/sessions', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(async (req, res) => {
-  await assertQuestionnaireOwner(req.params.id, req.user.id, req.user.rol);
+router.post('/:id/sessions', authorize(...WRITERS), asyncHandler(async (req, res) => {
+  await assertQuestionnaireOwner(req.params.id, req.user);
   const parsed = z.object({ numeroSesion: z.number().int().positive(), nombre: z.string().trim().min(1).max(150), duracionMinutos: z.number().int().positive(), orden: z.number().int().positive() }).strict().safeParse(req.body);
   if (!parsed.success) throw new HttpError(400, 'Sesión inválida', 'VALIDATION_ERROR', parsed.error.flatten());
   const result = await query(
@@ -104,30 +130,32 @@ router.post('/:id/sessions', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandle
   sendData(res, result.rows[0], 201);
 }));
 
-router.post('/:id/sessions/:sessionId/items', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(async (req, res) => {
-  await assertQuestionnaireOwner(req.params.id, req.user.id, req.user.rol);
+router.post('/:id/sessions/:sessionId/items', authorize(...WRITERS), asyncHandler(async (req, res) => {
+  await assertQuestionnaireOwner(req.params.id, req.user);
   const parsed = z.object({ versionPreguntaId: z.string().uuid(), orden: z.number().int().positive(), valor: z.number().positive().default(1) }).strict().safeParse(req.body);
   if (!parsed.success) throw new HttpError(400, 'Ítem inválido', 'VALIDATION_ERROR', parsed.error.flatten());
   const result = await query(
     `INSERT INTO item_cuestionario (id_item, id_sesion_cuestionario, id_version_pregunta, orden, valor)
      SELECT $1, sc.id_sesion_cuestionario, vp.id_version_pregunta, $4, $5
-       FROM sesion_cuestionario sc CROSS JOIN version_pregunta vp
+       FROM sesion_cuestionario sc JOIN cuestionario c ON c.id_cuestionario = sc.id_cuestionario
+       CROSS JOIN version_pregunta vp JOIN pregunta p ON p.id_pregunta = vp.id_pregunta
       WHERE sc.id_sesion_cuestionario = $2 AND sc.id_cuestionario = $3
+        AND (p.id_institucion IS NULL OR p.id_institucion = c.id_institucion)
         AND vp.id_version_pregunta = $6 AND vp.estado = 'PUBLICADA'
         AND EXISTS (SELECT 1 FROM clave_respuesta cr WHERE cr.id_version_pregunta = vp.id_version_pregunta)
      RETURNING id_item AS id, orden, valor, id_version_pregunta AS "versionPreguntaId"`,
     [randomUUID(), req.params.sessionId, req.params.id, parsed.data.orden, parsed.data.valor, parsed.data.versionPreguntaId],
   );
-  if (!result.rowCount) throw new HttpError(400, 'La sesión no pertenece al cuestionario o la pregunta no está publicada/configurada', 'INVALID_ITEM');
+  if (!result.rowCount) throw new HttpError(400, 'La sesión no pertenece al cuestionario, o la pregunta no está publicada/configurada o es de otro colegio', 'INVALID_ITEM');
   sendData(res, result.rows[0], 201);
 }));
 
-router.post('/:id/publish', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(async (req, res) => {
+router.post('/:id/publish', authorize(...WRITERS), asyncHandler(async (req, res) => {
   await transaction(async (client) => {
-    const found = await client.query('SELECT id_cuestionario, id_creada_por, estado FROM cuestionario WHERE id_cuestionario = $1 FOR UPDATE', [req.params.id]);
+    const found = await client.query('SELECT id_cuestionario, id_creada_por, id_institucion, estado FROM cuestionario WHERE id_cuestionario = $1 FOR UPDATE', [req.params.id]);
     const questionnaire = found.rows[0];
     if (!questionnaire) throw new HttpError(404, 'Cuestionario no encontrado', 'NOT_FOUND');
-    if (questionnaire.id_creada_por !== req.user.id && req.user.rol !== 'ADMINISTRADOR') throw new HttpError(403, 'No puedes publicar este cuestionario', 'FORBIDDEN');
+    if (!canManage(req.user, questionnaire)) throw new HttpError(403, 'No puedes publicar este cuestionario', 'FORBIDDEN');
     if (questionnaire.estado !== 'BORRADOR') throw new HttpError(409, 'El cuestionario no está en borrador', 'IMMUTABLE_RESOURCE');
     const ready = await client.query(
       `SELECT count(DISTINCT sc.id_sesion_cuestionario)::int AS sesiones,
@@ -148,15 +176,15 @@ router.post('/:id/publish', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler
   sendData(res, { id: req.params.id, estado: 'PUBLICADO' });
 }));
 
-router.patch('/:id', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(async (req, res) => {
+router.patch('/:id', authorize(...WRITERS), asyncHandler(async (req, res) => {
   const parsed = z.object({ nombre: z.string().trim().min(1).max(180).optional(), estado: z.literal('ARCHIVADO').optional() })
     .strict().refine((value) => Object.keys(value).length > 0, 'Envía al menos un campo').safeParse(req.body);
   if (!parsed.success) throw new HttpError(400, 'Actualización de cuestionario inválida', 'VALIDATION_ERROR', parsed.error.flatten());
   const updated = await transaction(async (client) => {
-    const found = await client.query('SELECT id_creada_por, estado FROM cuestionario WHERE id_cuestionario = $1 FOR UPDATE', [req.params.id]);
+    const found = await client.query('SELECT id_creada_por, id_institucion, estado FROM cuestionario WHERE id_cuestionario = $1 FOR UPDATE', [req.params.id]);
     const questionnaire = found.rows[0];
     if (!questionnaire) throw new HttpError(404, 'Cuestionario no encontrado', 'NOT_FOUND');
-    if (questionnaire.id_creada_por !== req.user.id && req.user.rol !== 'ADMINISTRADOR') throw new HttpError(403, 'No puedes modificar este cuestionario', 'FORBIDDEN');
+    if (!canManage(req.user, questionnaire)) throw new HttpError(403, 'No puedes modificar este cuestionario', 'FORBIDDEN');
     if (parsed.data.nombre && questionnaire.estado !== 'BORRADOR') throw new HttpError(409, 'Solo se puede renombrar un cuestionario en borrador', 'IMMUTABLE_RESOURCE');
     if (parsed.data.estado && questionnaire.estado === 'ARCHIVADO') throw new HttpError(409, 'El cuestionario ya está archivado', 'INVALID_STATE');
     const result = await client.query(
@@ -175,8 +203,8 @@ router.patch('/:id', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(async 
   sendData(res, updated);
 }));
 
-router.delete('/:id/sessions/:sessionId', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(async (req, res) => {
-  await assertQuestionnaireOwner(req.params.id, req.user.id, req.user.rol);
+router.delete('/:id/sessions/:sessionId', authorize(...WRITERS), asyncHandler(async (req, res) => {
+  await assertQuestionnaireOwner(req.params.id, req.user);
   const deleted = await transaction(async (client) => {
     const session = await client.query('SELECT 1 FROM sesion_cuestionario WHERE id_sesion_cuestionario = $1 AND id_cuestionario = $2 FOR UPDATE', [req.params.sessionId, req.params.id]);
     if (!session.rowCount) return false;
@@ -188,8 +216,8 @@ router.delete('/:id/sessions/:sessionId', authorize('ADMINISTRADOR', 'PROFESOR')
   res.status(204).end();
 }));
 
-router.delete('/:id/sessions/:sessionId/items/:itemId', authorize('ADMINISTRADOR', 'PROFESOR'), asyncHandler(async (req, res) => {
-  await assertQuestionnaireOwner(req.params.id, req.user.id, req.user.rol);
+router.delete('/:id/sessions/:sessionId/items/:itemId', authorize(...WRITERS), asyncHandler(async (req, res) => {
+  await assertQuestionnaireOwner(req.params.id, req.user);
   const deleted = await query(
     `DELETE FROM item_cuestionario ic USING sesion_cuestionario sc
       WHERE ic.id_item = $1 AND ic.id_sesion_cuestionario = $2

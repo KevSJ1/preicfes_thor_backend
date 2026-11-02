@@ -43,7 +43,7 @@ PreICFES Thor API: a REST API (Node.js ≥20, Express 5, ES modules) over an **e
   - The global role is `usuario.id_rol`.
   - The institutional role is resolved from the `X-Institution-Id` header via an active `usuario_institucion` row in an active institution. `req.user.idInstitucion` is null unless that membership is verified.
 - `authorize(...roles)` passes if **either** role matches. Role codes: `ADMINISTRADOR`, `GESTOR_INSTITUCIONAL`, `PROFESOR`, `ESTUDIANTE`.
-- DB triggers add constraints. Only users whose global role is PROFESOR or GESTOR can be linked to an institution. A classroom's teacher must be a linked PROFESOR. Only the classroom's teacher can create assignments. Only active students can enroll.
+- DB triggers add constraints. Only users whose global role is PROFESOR, GESTOR or ESTUDIANTE can be linked to an institution, and a student can have only one ACTIVA link. A classroom's teacher must be a linked PROFESOR. Only the classroom's teacher can create assignments. Only active students can enroll.
 
 ### Domain notes
 
@@ -52,3 +52,10 @@ PreICFES Thor API: a REST API (Node.js ≥20, Express 5, ES modules) over an **e
   - Publishing a question version archives that question's previously published version.
 - Questionnaires contain sessions, and sessions contain items. An attempt is either free (`intento_libre`) or assigned (`intento_asignado`). `vista_origen_intento` unifies the two. It contains a UNION, so `FOR UPDATE` can't be used on queries joining it; lock `intento` separately.
 - An attempt's deadline is its start time plus the sum of its session durations, with a 1-minute grace period. It also expires when its assignment closes. Results come from the views `vista_resultado_intento`, `vista_resultado_aula` and `vista_progreso_institucion`.
+
+### Multitenancy
+
+- `pregunta`, `plantilla_evaluacion` and `cuestionario` have a nullable `id_institucion` (NULL = global, managed by the admin). The coordinator (GESTOR with a verified `X-Institution-Id`) manages only rows of their institution; ownership checks use `managedInstitution(user)`. Reuse `visibleQuestionnaire` / `memberInstitutions` from `db/fragments.js` for visibility.
+- A disabled institution (`estado <> 'ACTIVA'`) makes `authenticate`, login and refresh return 403 `SCHOOL_DISABLED` for its members (admins are exempt). Institution invitations live in `invitacion_institucion` (`utils/institution-membership.js`); global questionnaires are enabled per school in `institucion_cuestionario`.
+- Schema changes also go in `SQL/migrations/NNN_*.sql` (idempotent) and are mirrored into the dump.
+- Every non-admin user always has an ACTIVA link; new users get the system institution `COLEGIO POR ASIGNAR` (`PLACEHOLDER_INSTITUTION_ID` in `utils/institution-membership.js`). `PATCH /users/:id` with `institucionId` moves them to a real school, and activating without one fails with 409 `SCHOOL_REQUIRED`.

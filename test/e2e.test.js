@@ -73,12 +73,32 @@ describe('PreICFES Thor API', { skip }, () => {
     state.admin = admin.accessToken;
     state.adminRefresh = admin.refreshToken;
 
+    const request = await api('POST', '/api/v1/institution-requests', {
+      body: { nombreInstitucion: `Colegio ${run}`, nombreResponsable: 'Rectora', cargo: 'Rectora', correoInstitucional: `rectoria-${run}@test.local`, telefono: '3000000000', ciudad: 'Montería', rangoEstudiantes: '100-500', aceptaPoliticaDatos: true },
+    });
+    expectStatus(request, 201);
+    const approved = await api('PATCH', `/api/v1/institution-requests/${request.body.data.id}/review`, { token: state.admin, body: { estado: 'APROBADA' } });
+    expectStatus(approved, 200);
+    state.institution = approved.body.data.institucionId;
+    expectStatus(await api('PATCH', `/api/v1/institution-requests/${request.body.data.id}/review`, { token: state.admin, body: { estado: 'RECHAZADA' } }), 409);
+
+
     for (const [key, rol] of [['teacher', 'PROFESOR'], ['manager', 'GESTOR_INSTITUCIONAL'], ['student', 'ESTUDIANTE']]) {
       const correo = `${key}-${run}@test.local`;
       const registered = await api('POST', '/api/v1/auth/register', { body: { nombres: key, apellidos: 'Prueba', correo, contrasena: password } });
       expectStatus(registered, 201);
       expectStatus(await api('POST', '/api/v1/auth/login', { body: { correo, contrasena: password } }), 401);
-      expectStatus(await api('PATCH', `/api/v1/users/${registered.body.data.id}`, { token: state.admin, body: { estado: 'ACTIVO', rol } }), 200);
+      // Todo registro queda en COLEGIO POR ASIGNAR y no se activa hasta tener un colegio real.
+      const pending = await api('GET', `/api/v1/users/${registered.body.data.id}`, { token: state.admin });
+      assert.deepEqual(pending.body.data.colegios.map((colegio) => colegio.porAsignar), [true]);
+      assert.equal(pending.body.data.colegios[0].nombre, 'COLEGIO POR ASIGNAR');
+      const noSchool = await api('PATCH', `/api/v1/users/${registered.body.data.id}`, { token: state.admin, body: { estado: 'ACTIVO', rol } });
+      expectStatus(noSchool, 409);
+      assert.equal(noSchool.body.error.code, 'SCHOOL_REQUIRED');
+      expectStatus(await api('PATCH', `/api/v1/users/${registered.body.data.id}`, { token: state.admin, body: { estado: 'ACTIVO', rol, institucionId: '00000000-0000-4000-8000-000000000001' } }), 400);
+      const assigned = await api('PATCH', `/api/v1/users/${registered.body.data.id}`, { token: state.admin, body: { estado: 'ACTIVO', rol, institucionId: state.institution } });
+      expectStatus(assigned, 200);
+      assert.deepEqual(assigned.body.data.colegios.map((colegio) => [colegio.id, colegio.rol]), [[state.institution, rol]]);
       state[`${key}Id`] = registered.body.data.id;
       state[`${key}Email`] = correo;
       state[key] = (await login(correo)).accessToken;
@@ -134,15 +154,6 @@ describe('PreICFES Thor API', { skip }, () => {
   });
 
   test('institución, miembros y solicitud pública', async () => {
-    const request = await api('POST', '/api/v1/institution-requests', {
-      body: { nombreInstitucion: `Colegio ${run}`, nombreResponsable: 'Rectora', cargo: 'Rectora', correoInstitucional: `rectoria-${run}@test.local`, telefono: '3000000000', ciudad: 'Montería', rangoEstudiantes: '100-500', aceptaPoliticaDatos: true },
-    });
-    expectStatus(request, 201);
-    const approved = await api('PATCH', `/api/v1/institution-requests/${request.body.data.id}/review`, { token: state.admin, body: { estado: 'APROBADA' } });
-    expectStatus(approved, 200);
-    state.institution = approved.body.data.institucionId;
-    expectStatus(await api('PATCH', `/api/v1/institution-requests/${request.body.data.id}/review`, { token: state.admin, body: { estado: 'RECHAZADA' } }), 409);
-
     expectStatus(await api('POST', `/api/v1/institutions/${state.institution}/members`, { token: state.admin, body: { correo: state.managerEmail, rol: 'GESTOR_INSTITUCIONAL' } }), 201);
     // El gestor vincula al profesor usando X-Institution-Id.
     const mismatch = await api('POST', `/api/v1/institutions/${state.institution}/members`, { token: state.manager, institution: state.institution, body: { correo: state.studentEmail, rol: 'PROFESOR' } });
@@ -152,7 +163,7 @@ describe('PreICFES Thor API', { skip }, () => {
     expectStatus(await api('POST', `/api/v1/institutions/${state.institution}/members`, { token: state.manager, body: { correo: state.teacherEmail, rol: 'PROFESOR' } }), 403);
     const members = await api('GET', `/api/v1/institutions/${state.institution}/members`, { token: state.manager, institution: state.institution });
     expectStatus(members, 200);
-    assert.equal(members.body.data.length, 2);
+    assert.equal(members.body.data.length, 3);
   });
 
   test('catálogos administrables', async () => {
@@ -320,5 +331,152 @@ describe('PreICFES Thor API', { skip }, () => {
     const actions = new Set(entries.body.data.map((entry) => entry.accion));
     for (const action of ['CREAR_DESDE_SOLICITUD', 'VINCULAR', 'ACTUALIZAR']) assert.ok(actions.has(action), `falta ${action}`);
     expectStatus(await api('GET', '/api/v1/audit', { token: state.teacher }), 403);
+  });
+  test('colegios: invitación, alta directa de estudiantes y bloqueo por colegio deshabilitado', async () => {
+    const A = state.institution;
+    const asManager = (method, path, body) => api(method, path, { token: state.manager, institution: A, body });
+
+    // El coordinador genera el enlace; el estudiante entra con el código y queda activo en el colegio.
+    expectStatus(await api('POST', `/api/v1/institutions/${A}/invitations`, { token: state.teacher, institution: A, body: {} }), 403);
+    const invitation = await asManager('POST', `/api/v1/institutions/${A}/invitations`, { usosMaximos: 3 });
+    expectStatus(invitation, 201);
+    const code = invitation.body.data.codigo;
+    // Un estudiante ACTIVO que sigue en COLEGIO POR ASIGNAR (cuenta anterior a la regla) entra con el código.
+    const legacyEmail = `legacy-${run}@test.local`;
+    const legacyId = randomUUID();
+    await pool.query(
+      `INSERT INTO usuario (id_usuario, id_rol, nombres, apellidos, correo, contrasena_hash, estado, fecha_actualizacion)
+       SELECT $1, id_rol, 'Legacy', 'Prueba', $2, $3, 'ACTIVO', CURRENT_TIMESTAMP FROM rol WHERE codigo = 'ESTUDIANTE'`,
+      [legacyId, legacyEmail, await (await import('argon2')).default.hash(password)],
+    );
+    await pool.query(
+      `INSERT INTO usuario_institucion (id_usuario_institucion, id_institucion, id_usuario, id_rol_institucional)
+       SELECT gen_random_uuid(), '00000000-0000-4000-8000-000000000001', $1, id_rol FROM rol WHERE codigo = 'ESTUDIANTE'`,
+      [legacyId],
+    );
+    const legacy = (await login(legacyEmail)).accessToken;
+    expectStatus(await api('POST', '/api/v1/institutions/join', { token: legacy, body: { codigo: 'NOEXISTE1' } }), 400);
+    expectStatus(await api('POST', '/api/v1/institutions/join', { token: legacy, body: { codigo: code } }), 201);
+    const mine = await api('GET', '/api/v1/users/me/institutions', { token: legacy });
+    assert.deepEqual(mine.body.data.filter((item) => item.vinculacion === 'ACTIVA').map((item) => item.id), [A]);
+    const again = await api('POST', '/api/v1/institutions/join', { token: legacy, body: { codigo: code } });
+    expectStatus(again, 409);
+    assert.equal(again.body.error.code, 'ALREADY_MEMBER');
+    expectStatus(await api('POST', '/api/v1/institutions/join', { token: state.manager, body: { codigo: code } }), 403);
+
+    // Registro desde el enlace: entra ACTIVO y ya puede iniciar sesión sin aprobación del administrador.
+    const invitedEmail = `invitado-${run}@test.local`;
+    const registered = await api('POST', '/api/v1/auth/register', { body: { nombres: 'Invitado', apellidos: 'Prueba', correo: invitedEmail, contrasena: password, codigoInvitacion: code } });
+    expectStatus(registered, 201);
+    assert.equal(registered.body.data.estado, 'ACTIVO');
+    await login(invitedEmail);
+    // El enlace tenía 3 usos: un cuarto registro con el mismo código falla y no deja cuenta creada.
+    const exhaustedEmail = `agotado-${run}@test.local`;
+    expectStatus(await api('POST', '/api/v1/auth/register', { body: { nombres: 'x', apellidos: 'y', correo: exhaustedEmail, contrasena: password, codigoInvitacion: code } }), 201);
+    const exhausted = await api('POST', '/api/v1/auth/register', { body: { nombres: 'x', apellidos: 'y', correo: `otro-${run}@test.local`, contrasena: password, codigoInvitacion: code } });
+    expectStatus(exhausted, 400);
+    assert.equal(exhausted.body.error.code, 'INVITATION_INVALID');
+    assert.equal((await pool.query(`SELECT 1 FROM usuario WHERE correo = $1`, [`otro-${run}@test.local`])).rowCount, 0);
+    const revoked = await asManager('PATCH', `/api/v1/institutions/${A}/invitations/${invitation.body.data.id}`, { activa: false });
+    expectStatus(revoked, 200);
+
+    // Alta directa: crea la cuenta si no existe; solo dentro del propio colegio.
+    const direct = await asManager('POST', `/api/v1/institutions/${A}/students`, { correo: `directo-${run}@test.local`, nombres: 'Directo', apellidos: 'Prueba', contrasena: password });
+    expectStatus(direct, 201);
+    assert.equal(direct.body.data.rol, 'ESTUDIANTE');
+    await login(`directo-${run}@test.local`);
+    expectStatus(await asManager('POST', `/api/v1/institutions/${A}/students`, { correo: `nuevo-${run}@test.local` }), 404);
+    const students = await asManager('GET', `/api/v1/institutions/${A}/members?rol=ESTUDIANTE`);
+    assert.ok(students.body.data.length >= 3 && students.body.data.every((member) => member.rol === 'ESTUDIANTE'));
+
+    // El colegio comodín está protegido.
+    const placeholder = '00000000-0000-4000-8000-000000000001';
+    for (const [method, path, body] of [['PATCH', `/institutions/${placeholder}`, { estado: 'BLOQUEADA' }], ['POST', `/institutions/${placeholder}/invitations`, {}], ['POST', `/institutions/${placeholder}/students`, { correo: state.studentEmail }]]) {
+      const protectedResponse = await api(method, `/api/v1${path}`, { token: state.admin, body });
+      expectStatus(protectedResponse, 409);
+      assert.equal(protectedResponse.body.error.code, 'PROTECTED_INSTITUTION');
+    }
+
+    // Segundo colegio con su propio coordinador.
+    const B = (await api('POST', '/api/v1/institutions', { token: state.admin, body: { nombre: `Colegio B ${run}` } })).body.data.id;
+    const managerBEmail = `gestorb-${run}@test.local`;
+    const managerB = await api('POST', '/api/v1/auth/register', { body: { nombres: 'Gestor', apellidos: 'B', correo: managerBEmail, contrasena: password } });
+    expectStatus(await api('PATCH', `/api/v1/users/${managerB.body.data.id}`, { token: state.admin, body: { estado: 'ACTIVO', rol: 'GESTOR_INSTITUCIONAL', institucionId: B } }), 200);
+    expectStatus(await api('POST', `/api/v1/institutions/${B}/members`, { token: state.admin, body: { correo: managerBEmail, rol: 'GESTOR_INSTITUCIONAL' } }), 201);
+    const tokenB = (await login(managerBEmail)).accessToken;
+    expectStatus(await api('POST', `/api/v1/institutions/${B}/students`, { token: state.manager, institution: A, body: { correo: state.studentEmail } }), 403);
+    // Un estudiante no puede estar activo en dos colegios.
+    const twice = await api('POST', `/api/v1/institutions/${B}/students`, { token: tokenB, institution: B, body: { correo: state.studentEmail } });
+    expectStatus(twice, 409);
+    assert.equal(twice.body.error.code, 'ALREADY_IN_OTHER_INSTITUTION');
+
+    // Preguntas: el coordinador crea, publica y archiva solo las de su colegio.
+    const question = (enunciado) => ({
+      tipoPreguntaId: state.tipo, dificultadId: state.dificultad, enunciado,
+      opciones: [{ letra: 'A', contenido: '2', orden: 1 }, { letra: 'B', contenido: '3', orden: 2 }], respuestaCorrecta: 'A',
+    });
+    const missingHeader = await api('POST', '/api/v1/questions', { token: state.manager, body: question('sin colegio') });
+    expectStatus(missingHeader, 400);
+    assert.equal(missingHeader.body.error.code, 'INSTITUTION_REQUIRED');
+    expectStatus(await api('POST', '/api/v1/questions', { token: state.manager, institution: A, body: { ...question('ajena'), institucionId: B } }), 403);
+    const own = await asManager('POST', '/api/v1/questions', question('Pregunta del colegio A'));
+    expectStatus(own, 201);
+    expectStatus(await asManager('POST', `/api/v1/questions/${own.body.data.versionId}/publish`), 200);
+    const detail = await asManager('GET', `/api/v1/questions/${own.body.data.versionId}`);
+    assert.equal(detail.body.data.institucionId, A);
+    assert.equal(detail.body.data.clave.letra, 'A');
+    // El coordinador del colegio B no la ve, no la publica ni la archiva.
+    expectStatus(await api('GET', `/api/v1/questions/${own.body.data.versionId}`, { token: tokenB, institution: B }), 404);
+    expectStatus(await api('POST', `/api/v1/questions/${own.body.data.versionId}/archive`, { token: tokenB, institution: B }), 409);
+    const listB = await api('GET', '/api/v1/questions', { token: tokenB, institution: B });
+    assert.ok(!listB.body.data.some((item) => item.id === own.body.data.versionId));
+    // El coordinador no archiva preguntas globales; el administrador sí las ve todas.
+    expectStatus(await asManager('POST', `/api/v1/questions/${state.questions[1]}/archive`), 409);
+    const adminList = await api('GET', '/api/v1/questions?limit=200', { token: state.admin });
+    assert.ok(adminList.body.data.some((item) => item.id === own.body.data.versionId));
+
+    // Pruebas: un cuestionario global solo lo ve el estudiante del colegio si el administrador lo habilita.
+    expectStatus(await api('GET', `/api/v1/questionnaires/${state.questionnaire}`, { token: state.student }), 404);
+    expectStatus(await asManager('POST', `/api/v1/institutions/${A}/questionnaires`, { cuestionarioId: state.questionnaire }), 403);
+    expectStatus(await api('POST', `/api/v1/institutions/${A}/questionnaires`, { token: state.admin, body: { cuestionarioId: state.questionnaire } }), 201);
+    expectStatus(await api('GET', `/api/v1/questionnaires/${state.questionnaire}`, { token: state.student }), 200);
+    expectStatus(await api('POST', '/api/v1/attempts/free', { token: state.student, body: { cuestionarioId: state.questionnaire } }), 201);
+    expectStatus(await api('DELETE', `/api/v1/institutions/${A}/questionnaires/${state.questionnaire}`, { token: state.admin }), 204);
+    expectStatus(await api('GET', `/api/v1/questionnaires/${state.questionnaire}`, { token: state.student }), 404);
+
+    // El coordinador arma su propia prueba (plantilla + cuestionario) con preguntas de su colegio.
+    const template = await asManager('POST', '/api/v1/templates', { modalidadId: state.modalidad, nombre: `Plantilla A ${run}`, sesiones: [{ pruebaId: state.math, numeroSesion: 1, cantidadPreguntas: 1, duracionMinutos: 20, orden: 1 }] });
+    expectStatus(template, 201);
+    const own1 = await asManager('POST', '/api/v1/questionnaires', { plantillaId: template.body.data.id, nombre: `Prueba A ${run}` });
+    expectStatus(own1, 201);
+    assert.equal(own1.body.data.institucionId, A);
+    const qid = own1.body.data.id;
+    const session = await asManager('POST', `/api/v1/questionnaires/${qid}/sessions`, { numeroSesion: 1, nombre: 'S1', duracionMinutos: 20, orden: 1 });
+    expectStatus(await asManager('POST', `/api/v1/questionnaires/${qid}/sessions/${session.body.data.id}/items`, { versionPreguntaId: own.body.data.versionId, orden: 1 }), 201);
+    expectStatus(await asManager('POST', `/api/v1/questionnaires/${qid}/publish`), 200);
+    expectStatus(await api('GET', `/api/v1/questionnaires/${qid}`, { token: state.student }), 200);
+    expectStatus(await api('GET', `/api/v1/questionnaires/${qid}`, { token: tokenB, institution: B }), 404);
+    // Una pregunta del colegio A no entra en un cuestionario global del administrador.
+    const globalQ = await api('POST', '/api/v1/questionnaires', { token: state.admin, body: { plantillaId: template.body.data.id, nombre: `Global ${run}` } });
+    expectStatus(globalQ, 400);
+    expectStatus(await asManager('PATCH', `/api/v1/questionnaires/${qid}`, { estado: 'ARCHIVADO' }), 200);
+    expectStatus(await api('GET', `/api/v1/questionnaires/${qid}`, { token: state.student }), 404);
+
+    // Colegio deshabilitado: bloquea a sus usuarios (login y peticiones) hasta que se reactive.
+    const bToken = (await api('POST', '/api/v1/auth/login', { body: { correo: managerBEmail, contrasena: password } })).body.data;
+    expectStatus(await api('PATCH', `/api/v1/institutions/${B}`, { token: tokenB, institution: B, body: { estado: 'BLOQUEADA' } }), 403);
+    expectStatus(await api('PATCH', `/api/v1/institutions/${A}`, { token: state.admin, body: { estado: 'BLOQUEADA' } }), 200);
+    for (const token of [state.student, state.manager, state.teacher]) {
+      const blocked = await api('GET', '/api/v1/auth/me', { token });
+      expectStatus(blocked, 403);
+      assert.equal(blocked.body.error.code, 'SCHOOL_DISABLED');
+    }
+    const blockedLogin = await api('POST', '/api/v1/auth/login', { body: { correo: state.studentEmail, contrasena: password } });
+    expectStatus(blockedLogin, 403);
+    assert.equal(blockedLogin.body.error.code, 'SCHOOL_DISABLED');
+    expectStatus(await api('POST', '/api/v1/auth/refresh', { body: { refreshToken: bToken.refreshToken } }), 200);
+    expectStatus(await api('GET', '/api/v1/auth/me', { token: state.admin }), 200);
+    expectStatus(await api('PATCH', `/api/v1/institutions/${A}`, { token: state.admin, body: { estado: 'ACTIVA' } }), 200);
+    expectStatus(await api('GET', '/api/v1/auth/me', { token: state.student }), 200);
   });
 });

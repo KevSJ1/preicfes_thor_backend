@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { query, transaction } from '../db/pool.js';
+import { visibleQuestionnaire } from '../db/fragments.js';
 import { authenticate, authorize } from '../middleware/auth.js';
 import { audit } from '../utils/audit.js';
 import { asyncHandler, HttpError, isUuid, parseLimit, requireUuidParams, sendData } from '../utils/http.js';
@@ -257,7 +258,10 @@ router.post('/:id/assignments', authorize('PROFESOR'), asyncHandler(async (req, 
     .strict().refine((v) => !v.fechaCierre || new Date(v.fechaCierre) > new Date(v.fechaApertura), { message: 'fechaCierre debe ser posterior a fechaApertura', path: ['fechaCierre'] })
     .safeParse(req.body);
   if (!parsed.success) throw new HttpError(400, 'Asignación inválida', 'VALIDATION_ERROR', parsed.error.flatten());
-  const questionnaire = await query(`SELECT 1 FROM cuestionario WHERE id_cuestionario = $1 AND estado = 'PUBLICADO'`, [parsed.data.cuestionarioId]);
+  const questionnaire = await query(
+    `SELECT 1 FROM cuestionario c WHERE c.id_cuestionario = $1 AND c.estado = 'PUBLICADO' AND ${visibleQuestionnaire('c', '$2', `'PROFESOR'`, 'NULL::uuid')}`,
+    [parsed.data.cuestionarioId, req.user.id],
+  );
   if (!questionnaire.rowCount) throw new HttpError(400, 'El cuestionario no existe o no está publicado', 'INVALID_REFERENCE');
   const result = await query(
     `INSERT INTO asignacion_aula
