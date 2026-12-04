@@ -77,6 +77,13 @@ postman/                # Colección y entorno de Postman
 > # o en local: psql "$DATABASE_URL" -f SQL/migrations/001_perfil_y_google.sql
 > ```
 
+### Despliegue en un VPS
+
+- Define en `.env`: `NODE_ENV=production`, secretos JWT, `POSTGRES_PASSWORD`, `CORS_ORIGINS` (origen del frontend), `TRUST_PROXY=1` si hay nginx delante y `PUBLIC_BASE_URL` (p. ej. `https://tu-dominio`) para que las URLs de imágenes subidas salgan con el dominio público.
+- Las imágenes de `POST /media/upload` se guardan en el volumen `uploads_data` (`/app/uploads`); inclúyelo en tus respaldos junto con `postgres_data`.
+- nginx debe enviar `/api/` a la API sin interceptar `.png`/`.jpg` dentro de `/api/`, y permitir cuerpos de al menos 5 MB (`client_max_body_size 6m;`). Pasa `Host` y `X-Forwarded-Proto`.
+- Para actualizar: `git pull && docker compose up -d --build` (los volúmenes se conservan).
+
 > [!WARNING]
 > El dump trae un usuario de muestra con hash existente; el seed lo deja inactivo por seguridad. No reutilices ese hash ni datos personales del dump en producción.
 
@@ -266,6 +273,8 @@ Solo metadatos; el binario vive en un almacenamiento privado que entrega la URL.
 | --- | --- | --- | --- |
 | `GET` | `/media` | `ADM` `PROF` | Listado. |
 | `POST` | `/media` | `ADM` `PROF` | Registra un recurso. |
+| `POST` | `/media/upload?nombreArchivo=&textoAlternativo=` | `ADM` `PROF` `GEST` | Sube una imagen (cuerpo binario PNG/JPEG/WEBP/GIF, máx. 5 MB; valida firma de bytes, 415/413). Devuelve el recurso con URL pública. |
+| `GET` | `/media/archivos/:archivo` | público | Sirve las imágenes subidas. |
 | `GET` | `/media/:id` | `ADM` `PROF` | Detalle. |
 | `DELETE` | `/media/:id` | `ADM` `PROF` | Elimina (no si está en uso). |
 | `GET` | `/media/sources` | `ADM` `PROF` | Fuentes. |

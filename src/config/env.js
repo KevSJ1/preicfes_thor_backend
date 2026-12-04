@@ -15,6 +15,10 @@ const schema = z.object({
   // Número de proxies confiables delante de la API (0 = conexión directa). Afecta req.ip y el rate limit.
   TRUST_PROXY: z.coerce.number().int().nonnegative().default(0),
   // ID de cliente OAuth (tipo "Aplicación web") de Google Cloud. Vacío = inicio de sesión con Google deshabilitado.
+  // Carpeta donde se guardan las imágenes subidas por POST /media/upload (montar como volumen en producción).
+  UPLOADS_DIR: z.string().trim().default('uploads'),
+  // URL pública base de la API (p. ej. https://app.example.com). Vacío = se deduce de la petición.
+  PUBLIC_BASE_URL: z.string().trim().optional().transform((value) => value?.replace(/\/+$/, '') || undefined),
   GOOGLE_CLIENT_ID: z.string().trim().optional().transform((value) => value || undefined),
 });
 

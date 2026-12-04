@@ -374,7 +374,7 @@ if (data.google.habilitado) {
 
   <article class="ep">
     <div class="ep-head"><span class="m get">GET</span><code>/users</code><span class="roles">Administrador</span></div>
-    <p>Lista de usuarios. Filtros opcionales: <code>?q=</code> (nombre o correo), <code>?estado=PENDIENTE|ACTIVO|BLOQUEADO|INACTIVO</code>, <code>?rol=</code>, <code>?limit=</code>, <code>?offset=</code>.</p>
+    <p>Lista de usuarios. Filtros opcionales: <code>?q=</code> (nombre o correo), <code>?estado=PENDIENTE|ACTIVO|BLOQUEADO|INACTIVO</code>, <code>?rol=</code>, <code>?limit=</code>, <code>?offset=</code>. Cada usuario incluye <code>institucion</code> (<code>{ "id", "nombre" }</code>): su colegio activo más reciente, o <code>null</code> si no tiene (pendientes, administradores o quienes siguen en «COLEGIO POR ASIGNAR»).</p>
   </article>
 
   <article class="ep">
@@ -535,7 +535,7 @@ if (data.google.habilitado) {
 
 <section id="media" class="ref">
   <h2>Recursos multimedia y fuentes</h2>
-  <p>La API guarda solo los <strong>metadatos</strong> del archivo; el archivo debe estar subido en un almacenamiento externo que proporcione la URL.</p>
+  <p>Puedes registrar una URL externa con <code>POST /media</code> (la API guarda solo los metadatos) o subir una imagen directamente con <code>POST /media/upload</code>.</p>
 
   <article class="ep">
     <div class="ep-head"><span class="m get">GET</span><code>/media</code><span class="roles">Administrador · Profesor</span></div>
@@ -547,6 +547,20 @@ if (data.google.habilitado) {
     <pre><code>{ "tipo": "IMAGEN", "url": "https://cdn.ejemplo.com/grafica.png", "nombreArchivo": "grafica.png",
   "mimeType": "image/png", "textoAlternativo": "Gráfica de barras de ventas", "tamanoBytes": 48213 }</code></pre>
     <p>El <code>mimeType</code> debe corresponder al tipo (<code>image/*</code>, <code>audio/*</code>, <code>video/*</code>, o <code>application/*</code>/<code>text/*</code> para documentos). Usa el <code>id</code> devuelto en <code>recursos</code> de preguntas y estímulos.</p>
+  </article>
+
+  <article class="ep">
+    <div class="ep-head"><span class="m post">POST</span><code>/media/upload</code><span class="roles">Administrador · Profesor · Gestor institucional</span></div>
+    <p>Sube una imagen. El cuerpo son los <strong>bytes del archivo</strong> (sin multipart) con <code>Content-Type</code> <code>image/png</code>, <code>image/jpeg</code>, <code>image/webp</code> o <code>image/gif</code>. Parámetros de consulta: <code>nombreArchivo</code> y <code>textoAlternativo</code> (opcionales).</p>
+    <pre><code>POST /api/v1/media/upload?nombreArchivo=grafica.png&amp;textoAlternativo=Gr%C3%A1fica%20de%20barras
+Content-Type: image/png
+Authorization: Bearer &lt;token&gt;</code></pre>
+    <p>Responde <code>201</code> con el mismo recurso de <code>POST /media</code> (<code>tipo: "IMAGEN"</code>) y una <code>url</code> pública bajo <code>/api/v1/media/archivos/&lt;uuid&gt;.&lt;ext&gt;</code>. El formato se valida por los primeros bytes del archivo, no por el <code>Content-Type</code>: si no es PNG, JPEG, WEBP o GIF responde <code>415 UNSUPPORTED_MEDIA_TYPE</code>; si pesa más de 5 MB, <code>413 PAYLOAD_TOO_LARGE</code>.</p>
+  </article>
+
+  <article class="ep">
+    <div class="ep-head"><span class="m get">GET</span><code>/media/archivos/:archivo</code><span class="roles">Público</span></div>
+    <p>Sirve las imágenes subidas (sin autenticación, para usarlas en etiquetas <code>&lt;img&gt;</code>).</p>
   </article>
 
   <article class="ep">

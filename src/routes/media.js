@@ -1,13 +1,30 @@
 import { randomUUID } from 'node:crypto';
-import { Router } from 'express';
+import { mkdir, unlink, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import express, { Router } from 'express';
 import { z } from 'zod';
+import { env } from '../config/env.js';
 import { query } from '../db/pool.js';
 import { authenticate, authorize } from '../middleware/auth.js';
 import { asyncHandler, HttpError, parseLimit, requireUuidParams, sendData } from '../utils/http.js';
 
-// Solo metadatos: el binario vive en un almacenamiento de objetos privado que entrega la URL.
+// POST / registra metadatos de una URL externa; POST /upload recibe la imagen y la guarda en UPLOADS_DIR.
 const router = Router();
 requireUuidParams(router, 'id');
+
+const uploadsDir = path.resolve(env.UPLOADS_DIR);
+const imageFormats = [
+  { mime: 'image/png', ext: 'png', matches: (b) => b.length >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 },
+  { mime: 'image/jpeg', ext: 'jpg', matches: (b) => b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  { mime: 'image/webp', ext: 'webp', matches: (b) => b.length >= 12 && b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP' },
+  { mime: 'image/gif', ext: 'gif', matches: (b) => b.length >= 4 && b.toString('latin1', 0, 4) === 'GIF8' },
+];
+const uploadBody = express.raw({ type: imageFormats.map((f) => f.mime), limit: '5mb' });
+
+// Público a propósito: lo consumen las etiquetas <img> (sin cabecera Authorization). Los nombres son UUID.
+router.use('/archivos', (_req, res, next) => { res.set('Cross-Origin-Resource-Policy', 'cross-origin'); next(); },
+  express.static(uploadsDir, { index: false, dotfiles: 'ignore', maxAge: '7d', immutable: true }));
+
 router.use(authenticate, authorize('ADMINISTRADOR', 'PROFESOR', 'GESTOR_INSTITUCIONAL'));
 
 const mediaColumns = `id_recurso AS id, tipo, url, nombre_archivo AS "nombreArchivo",
@@ -47,6 +64,42 @@ router.post('/', asyncHandler(async (req, res) => {
     [randomUUID(), req.user.id, data.tipo, data.url, data.nombreArchivo, data.textoAlternativo ?? null, data.mimeType, data.tamanoBytes ?? null],
   );
   sendData(res, result.rows[0], 201);
+}));
+
+router.post('/upload', uploadBody, asyncHandler(async (req, res) => {
+  const parsed = z.object({
+    nombreArchivo: z.string().trim().max(255).optional(),
+    textoAlternativo: z.string().max(500).optional(),
+  }).safeParse({
+    nombreArchivo: typeof req.query.nombreArchivo === 'string' ? req.query.nombreArchivo : undefined,
+    textoAlternativo: typeof req.query.textoAlternativo === 'string' ? req.query.textoAlternativo : undefined,
+  });
+  if (!parsed.success) throw new HttpError(400, 'Parámetros inválidos', 'VALIDATION_ERROR', parsed.error.flatten());
+  const body = req.body;
+  const format = Buffer.isBuffer(body) && body.length ? imageFormats.find((f) => f.matches(body)) : null;
+  if (!format) throw new HttpError(415, 'El archivo debe ser una imagen PNG, JPEG, WEBP o GIF', 'UNSUPPORTED_MEDIA_TYPE');
+
+  const id = randomUUID();
+  const fileName = `${id}.${format.ext}`;
+  const baseUrl = env.PUBLIC_BASE_URL ?? `${req.protocol}://${req.get('host')}`;
+  const url = `${baseUrl}${env.API_PREFIX}/media/archivos/${fileName}`;
+  const originalName = path.basename((parsed.data.nombreArchivo || '').replace(/\\/g, '/')) || `imagen.${format.ext}`;
+
+  await mkdir(uploadsDir, { recursive: true });
+  await writeFile(path.join(uploadsDir, fileName), body, { flag: 'wx' });
+  try {
+    const result = await query(
+      `INSERT INTO recurso_multimedia
+         (id_recurso, id_subido_por, tipo, url, nombre_archivo, texto_alternativo, mime_type, tamano_bytes)
+       VALUES ($1, $2, 'IMAGEN', $3, $4, $5, $6, $7)
+       RETURNING ${mediaColumns}`,
+      [id, req.user.id, url, originalName, parsed.data.textoAlternativo || null, format.mime, body.length],
+    );
+    sendData(res, result.rows[0], 201);
+  } catch (error) {
+    await unlink(path.join(uploadsDir, fileName)).catch(() => {});
+    throw error;
+  }
 }));
 
 router.get('/sources', asyncHandler(async (req, res) => {

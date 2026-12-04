@@ -33,6 +33,10 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
       TRUST_PROXY: ${TRUST_PROXY:-0}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      UPLOADS_DIR: /app/uploads
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+    volumes:
+      - uploads_data:/app/uploads
     ports:
       - "${API_PORT:-3000}:3000"
     depends_on:
@@ -41,3 +45,4 @@ services:
 
 volumes:
   postgres_data:
+  uploads_data:

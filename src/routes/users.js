@@ -22,6 +22,11 @@ const selectUser = `
                      FROM usuario_institucion ui JOIN institucion i ON i.id_institucion = ui.id_institucion
                      JOIN rol ri ON ri.id_rol = ui.id_rol_institucional
                     WHERE ui.id_usuario = u.id_usuario AND ui.estado = 'ACTIVA'), '[]'::jsonb) AS colegios,
+         (SELECT jsonb_build_object('id', i.id_institucion, 'nombre', i.nombre)
+            FROM usuario_institucion ui JOIN institucion i ON i.id_institucion = ui.id_institucion
+           WHERE ui.id_usuario = u.id_usuario AND ui.estado = 'ACTIVA' AND i.id_institucion <> '${PLACEHOLDER_INSTITUTION_ID}'
+           ORDER BY ui.fecha_vinculacion DESC, i.nombre
+           LIMIT 1) AS institucion,
          u.fecha_registro AS "fechaRegistro", u.fecha_actualizacion AS "fechaActualizacion"
     FROM usuario u LEFT JOIN rol r ON r.id_rol = u.id_rol`;
 
