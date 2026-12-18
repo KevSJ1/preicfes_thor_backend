@@ -34,6 +34,7 @@ describe('PreICFES Thor API', { skip }, () => {
   before(async () => {
     process.env.NODE_ENV = 'test';
     process.env.DATABASE_URL = databaseUrl;
+    process.env.PUBLIC_MIN_SAMPLE = '1';
     const { app } = await import('../src/app.js');
     ({ pool } = await import('../src/db/pool.js'));
     const argon2 = (await import('argon2')).default;
@@ -323,6 +324,140 @@ describe('PreICFES Thor API', { skip }, () => {
     assert.equal(answer.body.error.code, 'ATTEMPT_EXPIRED');
     const after = await api('GET', `/api/v1/attempts/${attemptId}/result`, { token: state.student });
     assert.equal(after.body.data.estado, 'VENCIDO');
+  });
+
+  test('preferencias de interfaz: modo oscuro y colores', async () => {
+    const initial = await api('GET', '/api/v1/auth/me', { token: state.student });
+    assert.deepEqual(initial.body.data.preferencias, { tema: 'SISTEMA', colorPrincipal: null, colorAcento: null });
+    const saved = await api('PATCH', '/api/v1/users/me/preferences', { token: state.student, body: { tema: 'OSCURO', colorPrincipal: '#1E88E5' } });
+    expectStatus(saved, 200);
+    assert.deepEqual(saved.body.data, { tema: 'OSCURO', colorPrincipal: '#1e88e5', colorAcento: null });
+    const merged = await api('PATCH', '/api/v1/users/me/preferences', { token: state.student, body: { colorAcento: '#ff9800' } });
+    assert.deepEqual(merged.body.data, { tema: 'OSCURO', colorPrincipal: '#1e88e5', colorAcento: '#ff9800' });
+    // Persisten entre sesiones y llegan en el login.
+    assert.deepEqual((await login(state.studentEmail)).user.preferencias, merged.body.data);
+    const reset = await api('PATCH', '/api/v1/users/me/preferences', { token: state.student, body: { tema: null, colorPrincipal: null } });
+    assert.deepEqual(reset.body.data, { tema: 'SISTEMA', colorPrincipal: null, colorAcento: '#ff9800' });
+    for (const body of [{ tema: 'NEGRO' }, { colorPrincipal: 'rojo' }, { colorPrincipal: 'javascript:1' }, {}, { otro: 1 }]) {
+      expectStatus(await api('PATCH', '/api/v1/users/me/preferences', { token: state.student, body }), 400);
+    }
+    // Las preferencias de un usuario no afectan a otro.
+    assert.equal((await api('GET', '/api/v1/users/me/preferences', { token: state.teacher })).body.data.tema, 'SISTEMA');
+    expectStatus(await api('GET', '/api/v1/users/me/preferences'), 401);
+  });
+
+  test('página del colegio: configuración del gestor y página pública', async () => {
+    const page = `/api/v1/institutions/${state.institution}/page`;
+    const asManager = (method, path, body) => api(method, path, { token: state.manager, institution: state.institution, body });
+    const initial = await asManager('GET', page);
+    expectStatus(initial, 200);
+    assert.equal(initial.body.data.configurada, false);
+    assert.ok(initial.body.data.slugSugerido);
+    // Solo el gestor de ese colegio (y el administrador) la ven o editan.
+    expectStatus(await api('GET', page, { token: state.teacher, institution: state.institution }), 403);
+    expectStatus(await api('GET', page, { token: state.student }), 403);
+    expectStatus(await api('PATCH', page, { token: state.manager, body: { publica: true } }), 403);
+
+    const slug = `colegio-${run}`;
+    expectStatus(await asManager('PATCH', page, { slug: 'Mal Slug' }), 400);
+    expectStatus(await asManager('PATCH', page, { logoUrl: 'javascript:alert(1)' }), 400);
+    expectStatus(await asManager('PATCH', page, { redes: { myspace: 'https://x.test' } }), 400);
+    const created = await asManager('PATCH', page, {
+      slug, publica: false, eslogan: 'Aprender es volar', descripcion: 'Colegio de prueba', logoUrl: 'https://cdn.example.com/logo.png',
+      redes: { instagram: 'https://instagram.com/colegio', facebook: null }, colorPrincipal: '#0D47A1', sitioWeb: 'https://colegio.example.com',
+    });
+    expectStatus(created, 200);
+    assert.equal(created.body.data.configurada, true);
+    assert.equal(created.body.data.logoUrl, 'https://cdn.example.com/logo.png');
+    assert.deepEqual(created.body.data.redes, { instagram: 'https://instagram.com/colegio' });
+    assert.equal(created.body.data.colorPrincipal, '#0d47a1');
+
+    // Mientras no sea pública, responde 404 aunque exista.
+    expectStatus(await api('GET', `/api/v1/public/colegios/${slug}`), 404);
+    const published = await asManager('PATCH', page, { publica: true });
+    assert.equal(published.body.data.rutaPublica, `/colegio/${slug}`);
+
+    const publicPage = await api('GET', `/api/v1/public/colegios/${slug}`);
+    expectStatus(publicPage, 200);
+    const view = publicPage.body.data;
+    assert.equal(view.eslogan, 'Aprender es volar');
+    assert.equal(view.logoUrl, 'https://cdn.example.com/logo.png');
+    assert.equal(view.id, undefined);
+    assert.equal(view.estadisticas.muestraSuficiente, true);
+    assert.equal(Number(view.estadisticas.promedioPorcentaje), 50);
+    assert.ok(view.estadisticas.areas.every((area) => area.area && !('estudianteId' in area)));
+    assert.ok(!JSON.stringify(view).includes(state.studentEmail), 'la página pública no expone personas');
+
+    // Ocultar contacto y estadísticas.
+    await asManager('PATCH', page, { mostrarContacto: false, mostrarEstadisticas: false });
+    const hidden = (await api('GET', `/api/v1/public/colegios/${slug}`)).body.data;
+    assert.equal(hidden.estadisticas, null);
+    assert.deepEqual(Object.keys(hidden.contacto), ['ciudad']);
+    const listed = await api('GET', '/api/v1/public/colegios');
+    assert.ok(listed.body.data.some((school) => school.slug === slug));
+
+    // Slug único entre colegios y colegio deshabilitado => 404.
+    const other = await api('POST', '/api/v1/institutions', { token: state.admin, body: { nombre: `Otro ${run}` } });
+    const conflict = await api('PATCH', `/api/v1/institutions/${other.body.data.id}/page`, { token: state.admin, body: { slug } });
+    expectStatus(conflict, 409);
+    assert.equal(conflict.body.error.code, 'SLUG_TAKEN');
+    const auto = await api('PATCH', `/api/v1/institutions/${other.body.data.id}/page`, { token: state.admin, body: { publica: true } });
+    expectStatus(auto, 200);
+    assert.equal(auto.body.data.slug, `otro-${run}`);
+    const empty = await api('GET', `/api/v1/public/colegios/${auto.body.data.slug}`);
+    assert.equal(empty.body.data.estadisticas.muestraSuficiente, false);
+    assert.equal(empty.body.data.estadisticas.promedioPorcentaje, null);
+    expectStatus(await api('PATCH', `/api/v1/institutions/${other.body.data.id}`, { token: state.admin, body: { estado: 'INACTIVA' } }), 200);
+    expectStatus(await api('GET', `/api/v1/public/colegios/${auto.body.data.slug}`), 404);
+    expectStatus(await api('PATCH', '/api/v1/institutions/00000000-0000-4000-8000-000000000001/page', { token: state.admin, body: { publica: true } }), 409);
+  });
+
+  test('estadísticas del gestor institucional', async () => {
+    const base = `/api/v1/institutions/${state.institution}/analytics`;
+    const get = (path) => api('GET', `${base}${path}`, { token: state.manager, institution: state.institution });
+    expectStatus(await api('GET', `${base}/resumen`, { token: state.teacher, institution: state.institution }), 403);
+    expectStatus(await api('GET', `${base}/resumen`, { token: state.student }), 403);
+    expectStatus(await api('GET', `${base}/resumen`), 401);
+    expectStatus(await api('GET', `${base}/resumen`, { token: state.manager }), 403, 'sin X-Institution-Id el gestor no gestiona');
+
+    const summary = await get('/resumen');
+    expectStatus(summary, 200);
+    assert.equal(summary.body.data.personas.estudiantes, 1);
+    assert.equal(summary.body.data.rendimiento.estudiantesEvaluados, 1);
+    assert.equal(summary.body.data.rendimiento.participacionPorcentaje, 100);
+    assert.equal(Number(summary.body.data.rendimiento.promedioPorcentaje), 50);
+    assert.equal(summary.body.data.intentos.porEstado.FINALIZADO, 1);
+
+    const areas = await get('/areas');
+    expectStatus(areas, 200);
+    assert.ok(areas.body.data.length >= 1);
+    assert.equal(areas.body.data.reduce((total, row) => total + row.preguntasEvaluadas, 0), 2);
+    const modalities = await get('/modalidades');
+    assert.equal(modalities.body.data[0].origen, 'ASIGNADO');
+    assert.equal(modalities.body.data[0].intentos, 1);
+    const questionnaires = await get('/cuestionarios');
+    assert.equal(questionnaires.body.data[0].intentos, 1);
+    const classrooms = await get('/aulas');
+    assert.equal(classrooms.body.data.find((row) => row.id === state.classroom).matriculados, 1);
+    const assignments = await get('/asignaciones');
+    assert.equal(assignments.body.data[0].presentaron, 1);
+    const trend = await get('/tendencia?granularidad=semana');
+    assert.equal(trend.body.data.length, 1);
+    const students = await get('/estudiantes?orden=promedio');
+    assert.equal(students.body.data[0].intentos, 1);
+    assert.equal((await get('/estudiantes?sinActividad=true')).body.data.length, 0);
+
+    // Filtros: otra modalidad / origen / fechas dejan el resultado vacío; valores inválidos => 400.
+    assert.equal((await get('/modalidades?origen=LIBRE')).body.data.length, 0);
+    assert.equal((await get('/tendencia?desde=2000-01-01&hasta=2000-12-31')).body.data.length, 0);
+    for (const path of ['/areas?desde=ayer', '/areas?modalidad=OTRA', '/areas?aulaId=x', '/tendencia?granularidad=dia', '/estudiantes?orden=clave', '/competencias', '/areas?desde=2026-02-01&hasta=2026-01-01']) {
+      expectStatus(await get(path), 400);
+    }
+    const prueba = areas.body.data.find((row) => row.pruebaId).pruebaId;
+    expectStatus(await get(`/competencias?pruebaId=${prueba}`), 200);
+    // Un gestor de otro colegio no ve estos datos; el administrador sí.
+    expectStatus(await api('GET', `${base}/resumen`, { token: state.admin }), 200);
+    expectStatus(await api('GET', `/api/v1/institutions/${randomUUID()}/analytics/resumen`, { token: state.admin }), 404);
   });
 
   test('bitácora de auditoría', async () => {

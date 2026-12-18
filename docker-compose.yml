@@ -33,6 +33,7 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
       TRUST_PROXY: ${TRUST_PROXY:-0}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      PUBLIC_MIN_SAMPLE: ${PUBLIC_MIN_SAMPLE:-5}
       UPLOADS_DIR: /app/uploads
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
     volumes:

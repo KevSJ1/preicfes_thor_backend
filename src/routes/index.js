@@ -10,7 +10,10 @@ import stimuli from './stimuli.js';
 import templates from './templates.js';
 import attempts from './attempts.js';
 import institutions from './institutions.js';
+import institutionAnalytics from './institution-analytics.js';
+import institutionPage from './institution-page.js';
 import media from './media.js';
+import publicPages from './public.js';
 import audit from './audit.js';
 
 const router = Router();
@@ -24,7 +27,10 @@ router.use('/questionnaires', questionnaires);
 router.use('/stimuli', stimuli);
 router.use('/templates', templates);
 router.use('/attempts', attempts);
+router.use('/institutions', institutionAnalytics);
+router.use('/institutions', institutionPage);
 router.use('/institutions', institutions);
+router.use('/public', publicPages);
 router.use('/media', media);
 router.use('/audit', audit);
 

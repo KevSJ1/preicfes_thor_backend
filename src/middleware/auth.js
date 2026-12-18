@@ -2,6 +2,7 @@ import jwt from 'jsonwebtoken';
 import { env } from '../config/env.js';
 import { query } from '../db/pool.js';
 import { HttpError, isUuid } from '../utils/http.js';
+import { normalizePreferences } from '../utils/preferences.js';
 
 /**
  * Vinculaciones activas del usuario con el estado de cada colegio. Un usuario cuyos colegios están todos
@@ -61,7 +62,7 @@ export async function authenticate(req, _res, next) {
     if (institutionId && !isUuid(institutionId)) throw new HttpError(400, 'X-Institution-Id debe ser un UUID', 'VALIDATION_ERROR');
 
     const result = await query(
-      `SELECT u.id_usuario, u.nombres, u.apellidos, u.correo, u.estado, u.foto_perfil_url,
+      `SELECT u.id_usuario, u.nombres, u.apellidos, u.correo, u.estado, u.foto_perfil_url, u.preferencias_ui,
               r.codigo AS rol_global
          FROM usuario u LEFT JOIN rol r ON r.id_rol = u.id_rol
         WHERE u.id_usuario = $1`,
@@ -78,6 +79,7 @@ export async function authenticate(req, _res, next) {
       apellidos: user.apellidos,
       correo: user.correo,
       fotoPerfilUrl: user.foto_perfil_url,
+      preferencias: normalizePreferences(user.preferencias_ui),
       rol: user.rol_global,
       rolInstitucional,
       // Solo se expone la institución si la vinculación activa fue verificada.

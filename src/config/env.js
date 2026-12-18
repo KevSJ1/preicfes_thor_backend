@@ -19,6 +19,8 @@ const schema = z.object({
   UPLOADS_DIR: z.string().trim().default('uploads'),
   // URL pública base de la API (p. ej. https://app.example.com). Vacío = se deduce de la petición.
   PUBLIC_BASE_URL: z.string().trim().optional().transform((value) => value?.replace(/\/+$/, '') || undefined),
+  // Estudiantes evaluados mínimos para que la página pública de un colegio muestre cifras de rendimiento.
+  PUBLIC_MIN_SAMPLE: z.coerce.number().int().positive().default(5),
   GOOGLE_CLIENT_ID: z.string().trim().optional().transform((value) => value || undefined),
 });
 

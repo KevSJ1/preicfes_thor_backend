@@ -18,7 +18,7 @@ const institutionFields = {
   telefono: z.string().trim().max(30).nullable().optional(),
   direccion: z.string().trim().max(255).nullable().optional(),
   ciudad: z.string().trim().max(100).nullable().optional(),
-  logoUrl: z.string().url().max(500).nullable().optional(),
+  logoUrl: z.string().url().max(500).refine((value) => /^https?:\/\//i.test(value), 'La URL debe ser http(s)').nullable().optional(),
 };
 const columnOf = { nombre: 'nombre', nit: 'nit', correo: 'correo', telefono: 'telefono', direccion: 'direccion', ciudad: 'ciudad', logoUrl: 'logo_url', estado: 'estado' };
 const institutionColumns = `id_institucion AS id, nombre, nit, correo, telefono, direccion, ciudad, logo_url AS "logoUrl", estado`;

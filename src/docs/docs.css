@@ -1,0 +1,27 @@
+/* Ajustes sobre Bootstrap 5.3 (servido en local desde /vendor por la CSP de helmet). */
+html { scroll-padding-top: 4.5rem; }
+.docs-sidebar { min-height: 100vh; }
+@media (min-width: 992px) {
+  .docs-sidebar { position: sticky; top: 0; height: 100vh; overflow-y: auto; }
+  html { scroll-padding-top: 1rem; }
+}
+.docs-main { max-width: 1080px; }
+.docs-main > section { margin-bottom: 2.75rem; }
+.docs-main h2 { font-size: 1.6rem; padding-top: .5rem; margin-bottom: .5rem; }
+.docs-main h3 { font-size: 1.15rem; margin: 1.4rem 0 .4rem; }
+.nav-link { color: var(--bs-body-color); border-radius: .375rem; font-size: .9rem; }
+.nav-link:hover, .nav-link.active { background: var(--bs-secondary-bg); color: var(--bs-emphasis-color); }
+.nav-link.active { font-weight: 600; }
+code { color: var(--bs-body-color); background: var(--bs-tertiary-bg); padding: .1em .35em; border-radius: .25rem; font-size: .88em; }
+pre { overflow-x: auto; margin: .5rem 0; }
+pre code { background: none; padding: 0; font-size: inherit; }
+.ep-head code { background: none; padding: 0; font-size: .95rem; font-weight: 600; word-break: break-all; }
+.ep ul { font-size: .92rem; padding-left: 1.25rem; }
+.ep p { margin: .5rem 0 .25rem; }
+.badge.m { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; min-width: 4.2rem; font-size: .75rem; }
+.badge.m-patch { background: #7a3fb0; color: #fff; }
+[data-bs-theme="dark"] .badge.m-patch { background: #c08cf0; color: #111; }
+.flow { counter-reset: step; padding-left: 0; }
+.flow li { counter-increment: step; position: relative; padding-left: 2.25rem; margin: .5rem 0; }
+.flow li::before { content: counter(step); position: absolute; left: 0; top: .1rem; width: 1.5rem; height: 1.5rem; border-radius: 50%;
+  background: var(--bs-primary); color: #fff; font-size: .8rem; display: flex; align-items: center; justify-content: center; }

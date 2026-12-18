@@ -11,6 +11,7 @@ import { assertSchoolEnabled, authenticate, signAccessToken } from '../middlewar
 import { sensitiveLimiter } from '../middleware/rate-limit.js';
 import { audit } from '../utils/audit.js';
 import { ensureMembership, redeemInstitutionInvitation } from '../utils/institution-membership.js';
+import { normalizePreferences } from '../utils/preferences.js';
 import { asyncHandler, HttpError, isUuid, sendData } from '../utils/http.js';
 
 const router = Router();
@@ -20,7 +21,7 @@ const digest = (value) => createHash('sha256').update(value).digest('hex');
 // Hash de relleno para que un correo inexistente tarde lo mismo que una contraseña incorrecta.
 const dummyHash = argon2.hash(randomUUID());
 const googleClient = env.GOOGLE_CLIENT_ID ? new OAuth2Client(env.GOOGLE_CLIENT_ID) : null;
-const userColumns = `u.id_usuario, u.nombres, u.apellidos, u.correo, u.estado, u.foto_perfil_url, r.codigo AS rol_global`;
+const userColumns = `u.id_usuario, u.nombres, u.apellidos, u.correo, u.estado, u.foto_perfil_url, u.preferencias_ui, r.codigo AS rol_global`;
 
 function issueRefreshToken(userId) {
   return jwt.sign({}, env.JWT_REFRESH_SECRET, {
@@ -48,6 +49,7 @@ function userSummary(user) {
     correo: user.correo,
     fotoPerfilUrl: user.foto_perfil_url ?? null,
     rol: user.rol_global ?? null,
+    preferencias: normalizePreferences(user.preferencias_ui),
   };
 }
 

@@ -82,7 +82,10 @@ postman/                # Colección y entorno de Postman
 - Define en `.env`: `NODE_ENV=production`, secretos JWT, `POSTGRES_PASSWORD`, `CORS_ORIGINS` (origen del frontend), `TRUST_PROXY=1` si hay nginx delante y `PUBLIC_BASE_URL` (p. ej. `https://tu-dominio`) para que las URLs de imágenes subidas salgan con el dominio público.
 - Las imágenes de `POST /media/upload` se guardan en el volumen `uploads_data` (`/app/uploads`); inclúyelo en tus respaldos junto con `postgres_data`.
 - nginx debe enviar `/api/` a la API sin interceptar `.png`/`.jpg` dentro de `/api/`, y permitir cuerpos de al menos 5 MB (`client_max_body_size 6m;`). Pasa `Host` y `X-Forwarded-Proto`.
-- Para actualizar: `git pull && docker compose up -d --build` (los volúmenes se conservan).
+- Para actualizar una instalación existente: `git pull && ./scripts/migrate.sh && docker compose up -d --build` (los volúmenes se conservan). `scripts/migrate.sh` aplica todas las migraciones de `SQL/migrations/` (son idempotentes) al contenedor `db`; haz antes un respaldo: `docker compose exec -T db pg_dump -U preicfes_app preicfes > respaldo-$(date +%F).sql`.
+- Esta versión añade la migración `004_preferencias_y_pagina_colegio.sql` (preferencias de interfaz y página del colegio). Sin aplicarla, el login falla porque busca `usuario.preferencias_ui`: **migra antes de levantar la nueva imagen**.
+- `PUBLIC_MIN_SAMPLE` (opcional, 5 por defecto): estudiantes evaluados mínimos para mostrar cifras de rendimiento en la página pública.
+- Para que el frontend sirva `/colegio/<slug>` con el sistema de rutas de la SPA, configura el `try_files` de nginx hacia `index.html`.
 
 > [!WARNING]
 > El dump trae un usuario de muestra con hash existente; el seed lo deja inactivo por seguridad. No reutilices ese hash ni datos personales del dump en producción.
@@ -120,7 +123,7 @@ npx newman run postman/PreICFES-Thor.postman_collection.json \
 
 ## Documentación de uso
 
-Con la API en marcha, abre `/api/documentacion` (por ejemplo `http://localhost:3000/api/documentacion`): guía HTML con autenticación, formato de errores, roles, flujos típicos y referencia de todos los endpoints con ejemplos. El archivo fuente está en `src/docs/index.html`; actualízalo al agregar o cambiar rutas.
+Con la API en marcha, abre `/api/documentacion` (por ejemplo `http://localhost:3000/api/documentacion`): guía HTML con autenticación, formato de errores, roles, flujos típicos y referencia de todos los endpoints con ejemplos. La página usa Bootstrap 5.3 (con modo claro/oscuro), servido en local desde `src/docs/vendor/` porque la CSP de helmet bloquea scripts externos. Los archivos fuente son `src/docs/index.html`, `docs.css` y `docs.js`; actualiza el HTML al agregar o cambiar rutas.
 
 ## Convenciones de API
 
@@ -211,6 +214,7 @@ Login, refresh y `/auth/me` incluyen `user.fotoPerfilUrl` (o `null`).
 | --- | --- | --- | --- |
 | `GET` | `/users/me/institutions` | 🔐 | Instituciones y roles vinculados. |
 | `PATCH` | `/users/me` | 🔐 | `{ nombres?, apellidos?, fotoPerfilUrl? }`. La foto es una URL http(s); `null` la quita. |
+| `GET` `PATCH` | `/users/me/preferences` | 🔐 | Modo oscuro y colores del usuario: `{ tema?: CLARO\|OSCURO\|SISTEMA, colorPrincipal?: "#RRGGBB", colorAcento?: "#RRGGBB" }`; `null` restablece la clave. También llegan en `login`, `refresh`, `GET /auth/me` (`preferencias`). |
 | `GET` | `/users?q=&estado=&rol=&offset=` | `ADM` | Listado con filtros. |
 | `GET` | `/users/:id` | `ADM` | Detalle. |
 | `PATCH` | `/users/:id` | `ADM` | `{ estado?, rol?, correoVerificado? }`. Desactivar o cambiar rol revoca sesiones; un admin no puede bloquearse a sí mismo. |
@@ -261,6 +265,10 @@ Ejemplo: `GET /catalogs/pruebas/:id/competencias`, `POST /catalogs/afirmaciones/
 | `GET` | `/institutions/:id/questionnaires` | `ADM` `GES` | Cuestionarios globales habilitados para el colegio. |
 | `POST` `DELETE` | `/institutions/:id/questionnaires[/:cuestionarioId]` | `ADM` | Habilita (`{ cuestionarioId }`, solo globales publicados) o quita un cuestionario global del colegio. |
 | `PATCH` | `/institutions/:id/members/:memberId` | `ADM` `GES` | `{ estado }`. |
+| `GET` `PATCH` | `/institutions/:id/page` | `ADM` `GES` | Configuración de la página del colegio: `{ slug?, publica?, eslogan?, descripcion?, mision?, vision?, sitioWeb?, redes?{facebook,instagram,x,youtube,tiktok,linkedin}, bannerUrl?, colorPrincipal?, mostrarContacto?, mostrarEstadisticas?, mostrarAreas?, logoUrl? }`. El `GET` incluye `slugSugerido` si aún no se configuró. Slug repetido: `409 SLUG_TAKEN`. |
+| `GET` | `/institutions/:id/analytics/{resumen,areas,competencias,modalidades,cuestionarios,aulas,asignaciones,tendencia,estudiantes}` | `ADM` `GES` | Estadísticas del colegio (solo intentos finalizados de sus estudiantes activos). Filtros: `desde`, `hasta` (AAAA-MM-DD), `modalidad` (`RAPIDO`\|`REAL`), `origen` (`ASIGNADO`\|`LIBRE`), `aulaId`. `competencias` exige `pruebaId`; `tendencia` acepta `granularidad=semana\|mes`; `estudiantes` acepta `orden`, `dir`, `sinActividad=true`; las listas aceptan `limit`/`offset`. |
+| `GET` | `/public/colegios[?q=&limit=]` | público | Colegios con página pública (slug, nombre, ciudad, logo). |
+| `GET` | `/public/colegios/:slug` | público | Página pública del colegio (404 si no es pública o el colegio no está ACTIVA). Solo datos agregados; las cifras de rendimiento aparecen con al menos `PUBLIC_MIN_SAMPLE` (5) estudiantes evaluados. |
 
 </details>
 

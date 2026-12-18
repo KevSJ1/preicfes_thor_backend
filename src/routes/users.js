@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { query, transaction } from '../db/pool.js';
 import { authenticate, authorize } from '../middleware/auth.js';
 import { audit } from '../utils/audit.js';
+import { mergePreferences, normalizePreferences, preferencesSchema } from '../utils/preferences.js';
 import { ensureMembership, leavePlaceholder, PLACEHOLDER_INSTITUTION_ID } from '../utils/institution-membership.js';
 import { asyncHandler, HttpError, isUuid, parseLimit, parseOffset, sendData, requireUuidParams } from '../utils/http.js';
 
@@ -16,7 +17,7 @@ const roles = ['ADMINISTRADOR', 'GESTOR_INSTITUCIONAL', 'PROFESOR', 'ESTUDIANTE'
 const selectUser = `
   SELECT u.id_usuario AS id, u.nombres, u.apellidos, u.correo, u.estado,
          u.correo_verificado AS "correoVerificado", r.codigo AS rol, u.foto_perfil_url AS "fotoPerfilUrl",
-         (u.google_sub IS NOT NULL) AS "vinculadoGoogle",
+         (u.google_sub IS NOT NULL) AS "vinculadoGoogle", u.preferencias_ui AS "preferencias",
          COALESCE((SELECT jsonb_agg(jsonb_build_object('id', i.id_institucion, 'nombre', i.nombre, 'estado', i.estado,
                         'rol', ri.codigo, 'porAsignar', i.id_institucion = '${PLACEHOLDER_INSTITUTION_ID}') ORDER BY i.nombre)
                      FROM usuario_institucion ui JOIN institucion i ON i.id_institucion = ui.id_institucion
@@ -29,6 +30,8 @@ const selectUser = `
            LIMIT 1) AS institucion,
          u.fecha_registro AS "fechaRegistro", u.fecha_actualizacion AS "fechaActualizacion"
     FROM usuario u LEFT JOIN rol r ON r.id_rol = u.id_rol`;
+
+const mapUser = (row) => ({ ...row, preferencias: normalizePreferences(row.preferencias) });
 
 router.get('/me/institutions', asyncHandler(async (req, res) => {
   const result = await query(
@@ -62,7 +65,22 @@ router.patch('/me', asyncHandler(async (req, res) => {
     [req.user.id, fields.nombres ?? null, fields.apellidos ?? null, 'fotoPerfilUrl' in fields, fields.fotoPerfilUrl ?? null],
   );
   const result = await query(`${selectUser} WHERE u.id_usuario = $1`, [req.user.id]);
-  sendData(res, result.rows[0]);
+  sendData(res, mapUser(result.rows[0]));
+}));
+
+// Preferencias de interfaz del propio usuario (modo oscuro y colores). Fusiona con lo guardado; null restablece una clave.
+router.get('/me/preferences', asyncHandler(async (req, res) => sendData(res, req.user.preferencias)));
+
+router.patch('/me/preferences', asyncHandler(async (req, res) => {
+  const parsed = preferencesSchema.safeParse(req.body);
+  if (!parsed.success) throw new HttpError(400, 'Preferencias inválidas', 'VALIDATION_ERROR', parsed.error.flatten());
+  const saved = await transaction(async (client) => {
+    const current = await client.query('SELECT preferencias_ui FROM usuario WHERE id_usuario = $1 FOR UPDATE', [req.user.id]);
+    const merged = mergePreferences(current.rows[0].preferencias_ui, parsed.data);
+    await client.query('UPDATE usuario SET preferencias_ui = $2, fecha_actualizacion = CURRENT_TIMESTAMP WHERE id_usuario = $1', [req.user.id, JSON.stringify(merged)]);
+    return merged;
+  });
+  sendData(res, saved);
 }));
 
 router.get('/', authorize('ADMINISTRADOR'), asyncHandler(async (req, res) => {
@@ -84,7 +102,7 @@ router.get('/', authorize('ADMINISTRADOR'), asyncHandler(async (req, res) => {
       ORDER BY u.fecha_registro DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
     params,
   );
-  sendData(res, result.rows);
+  sendData(res, result.rows.map(mapUser));
 }));
 
 router.get('/:id', authorize('ADMINISTRADOR'), asyncHandler(async (req, res) => {
@@ -98,7 +116,7 @@ router.get('/:id', authorize('ADMINISTRADOR'), asyncHandler(async (req, res) => 
       WHERE ui.id_usuario = $1 ORDER BY i.nombre`,
     [req.params.id],
   );
-  sendData(res, { ...result.rows[0], instituciones: institutions.rows });
+  sendData(res, { ...mapUser(result.rows[0]), instituciones: institutions.rows });
 }));
 
 router.patch('/:id', authorize('ADMINISTRADOR'), asyncHandler(async (req, res) => {
@@ -181,7 +199,7 @@ router.patch('/:id', authorize('ADMINISTRADOR'), asyncHandler(async (req, res) =
     await audit(client, req, { entidad: 'usuario', entidadId: req.params.id, accion: 'ACTUALIZAR', antes: before.rows[0], despues: after.rows[0] });
     return after.rows[0];
   });
-  sendData(res, updated);
+  sendData(res, mapUser(updated));
 }));
 
 export default router;
